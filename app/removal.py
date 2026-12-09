@@ -1,4 +1,6 @@
 """Plan verified, data-only mod removal without requiring tested firmware."""
+import re
+
 from . import fluidd_screws, kamp, mesh, mod_comments, mod_versions, mods, pa, screws, smoothing, warmup
 
 
@@ -14,6 +16,9 @@ def _legacy_state(files, path):
     module = mod_versions.MODULES[path]
     value = files[path]
     try:
+        if module is mods:
+            return mods.inspect_files({filename: _data(files, filename) for filename in mods.FILES},
+                {filename: getattr(files.get(filename), "original", None) for filename in mods.FILES})
         return module.inspect(data) if module is mods else module.inspect(data, getattr(value, "original", None))
     except (ValueError, SyntaxError, TypeError, AttributeError, UnicodeError) as error:
         return {"known": False, "enabled": None, "reason": str(error)}
@@ -22,11 +27,12 @@ def _legacy_state(files, path):
 def _present(files, path):
     if _commented(files, path):
         return True
+    if path == mods.TARGET:
+        owned = (rb"UNCURSER (?:BEGIN|END) " + re.escape(mods.MOD_ID.encode()) + rb":"
+                 rb"|\b_uncursed_(?:preheat|reset|job|job_id|cancelled|minimum_file)\b")
+        return any(re.search(owned, _data(files, filename) or b"") for filename in mods.FILES)
     if path in mod_versions.LEGACY_TARGETS:
-        state = _legacy_state(files, path)
-        if state.get("enabled") is not False:
-            return True
-        return path == mods.TARGET and any(marker in (_data(files, path) or b"") for marker in (b"UNCURSER", b"_uncursed_"))
+        return _legacy_state(files, path).get("enabled") is not False
     if path == smoothing.TARGET:
         return any(any(marker in (_data(files, filename) or b"") for marker in
                        (b"UNCURSER BEGIN homing_speed:", b"_UNCURSER_HOME_CENTRE", b"_uncursed_homing", b"_uncursed_first_home"))
@@ -110,7 +116,7 @@ def _undo(path, value, entry, owner):
         elif (matches == 0 and mod_versions.optional_metadata_change(change, owner)
               and owner not in mod_comments.read(regular.encode("utf-8"))):
             continue  # Supplemental metadata may be missing; owned code may not.
-        elif matches == 0 and before and regular.count(before) == 1:
+        elif mod_versions.restored_region(regular, before, after, original):
             continue  # Firmware already restored this exact owned region.
         else:
             raise ValueError("The owned code was edited, duplicated, or is ambiguously absent: " + path)
@@ -157,6 +163,8 @@ def _missing_recovery_data(files, path, record):
         value = files.get(filename)
         if value is None:
             continue
+        if path == mods.TARGET and value.data is None and value.sha256 is None:
+            missing = True
         if value.backup_error:
             return False
         original, digest = value.original, value.original_hash
@@ -169,6 +177,29 @@ def _missing_recovery_data(files, path, record):
         else:
             missing = True
     return missing
+
+
+def heating_incomplete(files, record=None):
+    try:
+        if record is not None:
+            scope = mod_versions.file_scope(mods.TARGET, record)
+            entries = record["files"] if "files" in record else {mods.TARGET: mod_versions.entry(record)}
+            for filename in scope:
+                data = _data(files, filename)
+                if data is None:
+                    return True
+                mod_versions.undo(data, entries[filename])
+            return False
+        parent = mods.inspect(_data(files, mods.TARGET) or b"")
+        if parent.get("enabled") is not True:
+            return True
+        sd = _data(files, mods.SD_TARGET) or b""
+        if (not parent.get("minimum") and mods.TARGET not in mod_comments.read(sd)
+                and b"_uncursed_minimum_file" not in sd):
+            return False  # Legacy normal heating never owned the SD module.
+        return not mods.inspect_files({mods.TARGET: _data(files, mods.TARGET), mods.SD_TARGET: sd}).get("patchable")
+    except (ValueError, TypeError, KeyError, AttributeError, UnicodeError, SyntaxError):
+        return True
 
 
 def pa_incomplete(files, record=None):
@@ -225,8 +256,15 @@ def inspect(files, records, *, metadata_error="", stock=None, identity=None, hea
                 if not state.get("known") or state.get("enabled") is not True:
                     raise ValueError("The unstamped mod is partial or unrecognized; automatic removal is unavailable.")
                 current = _verified(files, path)
-                baseline = mod_versions.disabled(path, current.data, current.original)
-                record = mod_versions.capture(path, baseline, current.data)
+                if path == mods.TARGET:
+                    if state.get("minimum"):
+                        raise ValueError("Unknown installed mod version: verified uninstall instructions are missing.")
+                    baseline = mods.transform(current.data, False)
+                    record = {"version": mod_versions.LEGACY_VERSION,
+                              "undo": mod_versions.capture_changes(path, baseline, current.data)}
+                else:
+                    baseline = mod_versions.disabled(path, current.data, current.original)
+                    record = mod_versions.capture(path, baseline, current.data)
             value.update(available=True, files=_recorded(files, path, record, stock))
         except (ValueError, TypeError, KeyError, AttributeError, UnicodeError, SyntaxError) as error:
             value["reason"] = str(error) or "This mod cannot be removed safely."
@@ -240,4 +278,6 @@ def inspect(files, records, *, metadata_error="", stock=None, identity=None, hea
                 except (ValueError, TypeError, KeyError, AttributeError, UnicodeError, SyntaxError) as error:
                     if value["present"]:
                         value["reason"] = str(error) or "Current-firmware recovery is unavailable."
+            if path == mods.TARGET and present:
+                value["incomplete"] = bool(value.get("incomplete") or heating_incomplete(files, records.get(path)))
     return result

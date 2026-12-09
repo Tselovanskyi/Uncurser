@@ -82,6 +82,7 @@ class Snapshot:
     pa: MeshSnapshot | None = None
     pa_library: MeshSnapshot | None = None
     pa_dependencies: dict = field(default_factory=dict)
+    heating_sd: MeshSnapshot | None = None
 
 
 def version_snapshot(snapshot):
@@ -238,6 +239,8 @@ def update_statuses(snapshot):
                 capture_homing(homing_baseline(snapshot), homing_current(snapshot))
             elif path == pa.TARGET:
                 capture_pa(pa_baseline(snapshot), pa_current(snapshot))
+            elif path == mods.TARGET:
+                heating_baseline(snapshot)
             else:
                 if not value.analysis.get("patchable"):
                     raise ValueError(value.analysis.get("reason") or "The installed mod code cannot be enrolled safely.")
@@ -309,6 +312,8 @@ def automatic_updates(snapshot, choices):
                     capture_homing(homing_baseline(snapshot), homing_current(snapshot))
                 elif path == pa.TARGET:
                     capture_pa(pa_baseline(snapshot), pa_current(snapshot))
+                elif path == mods.TARGET:
+                    heating_baseline(snapshot)
                 else:
                     baseline = mod_versions.disabled(path, value.data, value.original)
                     mod_versions.capture(path, baseline, value.data)
@@ -533,6 +538,7 @@ def scan_homing(remote, module=smoothing.HOMING):
 
 def scan_paths():
     paths = [mods.TARGET, mods.ORIGINAL, mods.MANIFEST, mesh.TARGET]
+    paths.extend((mods.SD.TARGET, mods.SD.ORIGINAL, mods.SD.MANIFEST))
     for module in (mesh, mesh_temperature, smoothing):
         paths.extend((module.TARGET, module.ORIGINAL, module.MANIFEST))
     paths.extend((smoothing.HOMING.TARGET, smoothing.HOMING.ORIGINAL, smoothing.HOMING.MANIFEST))
@@ -648,12 +654,13 @@ def scan(connection, known_hosts, progress=lambda message: None, *, ignored_mods
         smoothing_snapshot = scan_config(remote, smoothing, tree)
         homing_snapshot = scan_homing(remote)
         warmup_snapshot = scan_homing(remote, warmup)
+        heating_sd = scan_homing(remote, mods.SD)
         kamp_snapshot = scan_homing(remote, kamp)
         pa_snapshot, pa_library, pa_dependencies = scan_pa(remote)
         screws_snapshot = scan_screws(remote, mesh_snapshot, tree)
         versions_snapshot = scan_versions(remote)
         records = mod_versions.load(versions_snapshot.data) if versions_snapshot.analysis["known"] else {}
-        known_paths = {mods.TARGET, mesh.TARGET, mesh_temperature.TARGET, smoothing.TARGET,
+        known_paths = {mods.TARGET, mods.SD_TARGET, mesh.TARGET, mesh_temperature.TARGET, smoothing.TARGET,
                        smoothing.HOMING.TARGET, warmup.TARGET, kamp.TARGET, *pa.FILES, *(module.TARGET for module in screws.SCAN_FILES),
                        *(module.TARGET for module in fluidd_screws.FILES)}
         scopes = record_scopes(records, strict=True)
@@ -679,13 +686,16 @@ def scan(connection, known_hosts, progress=lambda message: None, *, ignored_mods
         values = {mesh.TARGET: mesh_snapshot, mesh_temperature.TARGET: temperature_snapshot,
                   smoothing.TARGET: smoothing_snapshot, smoothing.HOMING.TARGET: homing_snapshot,
                   warmup.TARGET: warmup_snapshot, kamp.TARGET: kamp_snapshot,
-                  pa.TARGET: pa_snapshot, pa.LIBRARY: pa_library,
+                   pa.TARGET: pa_snapshot, pa.LIBRARY: pa_library, mods.SD_TARGET: heating_sd,
                   **(screws_snapshot.files if screws_snapshot else {}),
                   **(screws_snapshot.frontend if screws_snapshot else {})}
         values.update(unknown_files)
         from . import removal
         pa_recovery = bool((pa.TARGET in records or pa_snapshot.analysis.get("present"))
             and (pa.TARGET not in records or removal.pa_incomplete(values, records[pa.TARGET])))
+        heat_recovery = bool(mods.TARGET in records and removal.heating_incomplete(
+            {**values, mods.TARGET: SimpleNamespace(data=current["data"] if current else None)},
+            records[mods.TARGET]))
         missing_proof = versions_snapshot.data is None or bool(versions_snapshot.backup_error) or any(
             (original is None if filename == mods.TARGET else
              values.get(filename) is None or bool(values[filename].backup_error)
@@ -701,7 +711,7 @@ def scan(connection, known_hosts, progress=lambda message: None, *, ignored_mods
                        for filename, entry in record.get("files", {}).items()
                        if "created" in entry or "created_binary" in entry}
         if (network.device_identity(state)[0] == "F008"
-                and (missing_proof or changed_firmware or pa_recovery or network.is_untested(state)
+                and (missing_proof or changed_firmware or pa_recovery or heat_recovery or network.is_untested(state)
                      or added_paths or any(pair.get("reason", "obsolete") != "obsolete" for pair in storage_cleanup))):
             progress("Checking stock firmware recovery files…")
             stock_snapshot = stock.scan(remote, state, **({"extra_paths": tuple(sorted(added_paths))} if added_paths else {}))
@@ -736,7 +746,8 @@ def scan(connection, known_hosts, progress=lambda message: None, *, ignored_mods
                     original_identity=original_source, stock=stock_snapshot, storage_cleanup=storage_cleanup,
                     unknown_files=unknown_files, ignored_mods=tuple(ignored_mods), warmup=warmup_snapshot,
                     fluidd_macros=macro_preferences, fluidd_error=macro_error, kamp=kamp_snapshot,
-                    pa=pa_snapshot, pa_library=pa_library, pa_dependencies=pa_dependencies)
+                    pa=pa_snapshot, pa_library=pa_library, pa_dependencies=pa_dependencies, heating_sd=heating_sd)
+    result.analysis = mods.inspect_files(heating_current(result), heating_originals(result))
     result.storage_error = "\n".join(dict.fromkeys(
         value.backup_error for module, value in file_entries(result) if value and value.backup_error
         and module.TARGET not in result.unknown_files
@@ -745,7 +756,7 @@ def scan(connection, known_hosts, progress=lambda message: None, *, ignored_mods
         result.storage_error = result.storage_error or versions_snapshot.analysis["reason"]
     if versions_snapshot.analysis["known"]:
         for path, record in installed_records(result).items():
-            if path not in mod_versions.VERSIONS or path in (screws.PYTHON, smoothing.TARGET, pa.TARGET):
+            if path not in mod_versions.VERSIONS or path in (mods.TARGET, screws.PYTHON, smoothing.TARGET, pa.TARGET):
                 continue
             value = file_snapshot(result, path)
             if value.analysis.get("include_error") or value.analysis.get("dependency_error"):
@@ -764,6 +775,21 @@ def scan(connection, known_hosts, progress=lambda message: None, *, ignored_mods
             except (ValueError, SyntaxError, TypeError, AttributeError, UnicodeError) as error:
                 value.analysis = {"known": False, "enabled": None, "patchable": False,
                                   "label": "Conflict", "reason": str(error)}
+        heating_record = installed_records(result).get(mods.TARGET)
+        if heating_record:
+            try:
+                baseline = heating_baseline(result, heating_record)
+                state = mods.inspect_files(baseline, heating_originals(result))
+                current_minimum = bool(result.analysis.get("minimum"))
+                mods.transform_files(baseline, True, minimum=current_minimum)
+                newer = mod_versions.version(heating_record["version"]) > mod_versions.version(mod_versions.VERSIONS[mods.TARGET])
+                state.update(enabled=True, minimum=current_minimum, patchable=bool(state.get("patchable") and not newer),
+                             label="Uncursed" if state.get("known") else "Unknown + Uncursed",
+                             reason="This mod was installed by a newer app." if newer else state.get("reason", ""))
+                result.analysis = state
+            except (ValueError, SyntaxError, TypeError, AttributeError, UnicodeError) as error:
+                result.analysis = {"known": False, "enabled": None, "patchable": False,
+                                   "label": "Conflict", "reason": str(error)}
         homing_record = installed_records(result).get(smoothing.TARGET)
         if homing_record:
             try:
@@ -880,6 +906,7 @@ def prepare_mesh(snapshot, desired, restore=False, full_risk=False, module=mesh)
 
 def file_entries(snapshot):
     return ((mods, snapshot), (mesh, snapshot.mesh), (mesh_temperature, snapshot.mesh_temperature),
+            (mods.SD, snapshot.heating_sd),
             (smoothing, snapshot.smoothing), (smoothing.HOMING, snapshot.homing), (warmup, snapshot.warmup), (kamp, snapshot.kamp),
             (pa, snapshot.pa), (recorded_file(pa.LIBRARY), snapshot.pa_library)) + tuple(
         (module, snapshot.screws.files[module.TARGET]) for module in screws.SCAN_FILES
@@ -1016,16 +1043,20 @@ def firmware_issues(snapshot, *, removals=None):
             continue
         invalid_backup = bool(damaged.intersection(mod_versions.FILES[path])) or (path == screws.PYTHON and screws.LEGACY_CONFIG in damaged)
         obsolete_backup = bool(obsolete.intersection(mod_versions.FILES[path])) or (path == screws.PYTHON and screws.LEGACY_CONFIG in obsolete)
-        missing_pa_proof = bool(path == pa.TARGET and path in records and (
+        missing_proof = bool(path == pa.TARGET and path in records and (
             snapshot.pa is None or snapshot.pa.original is None or snapshot.pa.original_hash is None
             or snapshot.pa_library is None or not snapshot.pa_library.original_absent
             or snapshot.pa_library.original_hash != mods.digest(b"")))
-        if status["present"] and (installed != current or invalid_backup or obsolete_backup or missing_pa_proof
+        if path == mods.TARGET and path in records:
+            missing_proof = any(value is None or value.original is None or value.original_hash is None
+                                for filename in (scopes[path] or ())
+                                for value in (file_snapshot(snapshot, filename),))
+        if status["present"] and (installed != current or invalid_backup or obsolete_backup or missing_proof
                                   or status.get("header") or status.get("incomplete")):
             result[path] = {**status, "installed_firmware": installed, "current_firmware": current,
                             "firmware_reason": ("Its installed files are incomplete." if status.get("incomplete") else
                                                 "Its original backup is damaged or incomplete." if invalid_backup else
-                                                "Its original backup or absence proof is missing." if missing_pa_proof else
+                                                "Its original backup or absence proof is missing." if missing_proof else
                                                 "Its uninstall record is missing." if status.get("header") and installed == current else
                                                 "Installed firmware is unknown." if installed is None else
                                                 "Installed on firmware " + installed + "; current firmware is " + current + "." if installed != current else
@@ -1102,6 +1133,9 @@ def require_apply_policy(status, choices, restore=False, update=False):
 
 
 def mod_snapshot(snapshot, path):
+    if path == mods.TARGET and snapshot.heating_sd is not None:
+        return replace(snapshot, backup_error=" ".join(value.backup_error for value in
+            (snapshot, snapshot.heating_sd) if value.backup_error))
     if path == screws.PYTHON:
         return snapshot.screws
     if path == pa.TARGET:
@@ -1227,6 +1261,8 @@ def helper_baseline(snapshot, record=None):
 
 
 def record_baseline(snapshot, path, record):
+    if path == mods.TARGET:
+        return heating_baseline(snapshot, record)
     if path == screws.PYTHON:
         return helper_baseline(snapshot, record)
     if path == smoothing.TARGET:
@@ -1234,6 +1270,73 @@ def record_baseline(snapshot, path, record):
     if path == pa.TARGET:
         return pa_baseline(snapshot, record)
     return mod_versions.undo(file_snapshot(snapshot, path).data, record)
+
+
+def heating_current(snapshot):
+    if snapshot.heating_sd is None:
+        raise ValueError("Scan both heating mod files before changing it.")
+    return {mods.TARGET: snapshot.data, mods.SD_TARGET: snapshot.heating_sd.data}
+
+
+def heating_originals(snapshot):
+    return {mods.TARGET: snapshot.original,
+            mods.SD_TARGET: snapshot.heating_sd.original if snapshot.heating_sd else None}
+
+
+def heating_baseline(snapshot, record=None):
+    current = heating_current(snapshot)
+    scope = mod_versions.file_scope(mods.TARGET, record) if record else mods.FILES
+    for filename in scope:
+        value = file_snapshot(snapshot, filename)
+        if value.backup_error:
+            raise ValueError("The heating mod's original backup needs attention: " + value.backup_error)
+        if record and value.original is None:
+            raise ValueError("The heating mod's initial original backup is missing: " + filename)
+    if record:
+        current.update(mod_versions.undo_files(mods.TARGET, {name: current[name] for name in scope}, record))
+        return current
+    if snapshot.analysis.get("enabled") is True and snapshot.original is None:
+        raise ValueError("The heating mod's initial original backup is missing.")
+    return mods.transform_files(current, False)
+
+
+def capture_heating(baseline, enabled, *, firmware=None):
+    pairs = {name: mods.replacements(name, mod_comments.strip(baseline[name]), mod_comments.strip(enabled[name]))
+             for name in mods.FILES}
+    return mod_versions.capture_files(mods.TARGET, baseline, enabled, pairs, firmware=firmware)
+
+
+def heating_desired(snapshot, desired, minimum):
+    if minimum is not None:
+        if type(minimum) is not bool:
+            raise ValueError("The minimum chamber setting must be on or off.")
+        if desired is False or (desired is None and snapshot.analysis.get("enabled") is not True):
+            raise ValueError("Enable Heat before homing & calibration before changing its customization.")
+        desired = True
+    return desired
+
+
+def prepare_heating(snapshot, desired, full_risk=False, minimum=None, *, record=None):
+    sd = snapshot.heating_sd
+    if (desired is False and record is None and sd is not None and isinstance(sd.data, bytes)
+            and sd.analysis.get("enabled") is False
+            and mods.TARGET not in mod_comments.read(sd.data)):
+        # Legacy installations never owned this file. Removing the parent must
+        # not enroll it or require an unrelated original backup.
+        parent = replace(snapshot, analysis=mods.inspect(snapshot.data))
+        return {mods.TARGET: prepare(parent, False, full_risk=full_risk)}
+    value = mod_snapshot(snapshot, mods.TARGET)
+    if value.backup_error:
+        raise ValueError(value.backup_error)
+    if not value.analysis.get("known") and not full_risk:
+        raise ValueError("The heating mod affects unknown files. Review compatibility first.")
+    if not value.analysis.get("patchable"):
+        raise ValueError(value.analysis.get("reason") or "The heating mod files are not safe to edit.")
+    if record and mod_versions.version(record["version"]) > mod_versions.version(mod_versions.VERSIONS[mods.TARGET]):
+        raise ValueError("This mod was installed by a newer app; use that app or Restore original.")
+    baseline = heating_baseline(snapshot, record)
+    setting = bool(snapshot.analysis.get("minimum")) if minimum is None else minimum
+    return mods.transform_files(baseline, bool(desired), minimum=bool(desired) and setting)
 
 
 def capture_helper(baseline, enabled, *, firmware=None):
@@ -1370,6 +1473,17 @@ def restorable(snapshot, full_risk=False):
     paths = {module.TARGET for module, value in file_entries(snapshot)
             if value and value.original is not None and not value.backup_error
             and value.original_identity == identity}
+    if snapshot.heating_sd is not None:
+        heating_paths = set(mods.FILES)
+        sd = snapshot.heating_sd
+        try:
+            record = installed_records(snapshot).get(mods.TARGET)
+            owns_sd = bool(record and mods.SD_TARGET in mod_versions.file_scope(mods.TARGET, record))
+            owns_sd |= bool(sd.data is not None and mods.TARGET in mod_comments.read(sd.data))
+        except (ValueError, TypeError, UnicodeError):
+            owns_sd = True
+        if (owns_sd or sd.original is not None or sd.analysis.get("enabled") is True) and not heating_paths.issubset(paths):
+            paths.difference_update(heating_paths)
     homing_paths = set(mod_versions.FILES[smoothing.TARGET])
     if not homing_paths.issubset(paths) and any(value and value.analysis.get("enabled") is not False
             for value in (snapshot.smoothing, snapshot.homing)):
@@ -1528,7 +1642,8 @@ def unknown_record_ids(snapshot):
         return set()
 
 
-def prepare_all(snapshot, desired, mesh_desired=None, restore=False, full_risk=False, temperature_desired=None, screws_desired=None, update=False, smoothing_desired=None, *, warmup_desired=None, kamp_desired=None, pa_desired=None, repair_targets=None, unknown_removals=()):
+def prepare_all(snapshot, desired, mesh_desired=None, restore=False, full_risk=False, temperature_desired=None, screws_desired=None, update=False, smoothing_desired=None, *, warmup_desired=None, kamp_desired=None, pa_desired=None, repair_targets=None, unknown_removals=(), minimum_desired=None):
+    desired = heating_desired(snapshot, desired, minimum_desired)
     choices = {mods.TARGET: desired, mesh.TARGET: mesh_desired, mesh_temperature.TARGET: temperature_desired,
                screws.PYTHON: screws_desired, smoothing.TARGET: smoothing_desired, warmup.TARGET: warmup_desired,
                kamp.TARGET: kamp_desired, pa.TARGET: pa_desired}
@@ -1601,7 +1716,7 @@ def prepare_all(snapshot, desired, mesh_desired=None, restore=False, full_risk=F
                 raise ValueError("Verify this mod's cleanup before reinstalling it: " + path)
     baselines = {}
     for path in touched if not restore else ():
-        if choices[path] is True and path not in (screws.PYTHON, smoothing.TARGET, pa.TARGET):
+        if choices[path] is True and path not in (mods.TARGET, screws.PYTHON, smoothing.TARGET, pa.TARGET):
             value = file_snapshot(snapshot, path)
             if value is None:
                 raise ValueError("Scan this mod's files before changing it: " + path)
@@ -1612,7 +1727,15 @@ def prepare_all(snapshot, desired, mesh_desired=None, restore=False, full_risk=F
     screws_desired = choices[screws.PYTHON]
     smoothing_desired = choices[smoothing.TARGET]
     if desired is not None or mods.TARGET in originals:
-        results[mods.TARGET] = prepare(snapshot, desired, True, full_risk) if restore else prepare_versioned(snapshot, mods.TARGET, desired, full_risk)
+        if restore:
+            results[mods.TARGET] = prepare(snapshot, desired, True, full_risk)
+            if mods.SD_TARGET in originals:
+                results[mods.SD_TARGET] = snapshot.heating_sd.original
+        else:
+            record = records.get(mods.TARGET)
+            results.update(prepare_heating(snapshot, desired, full_risk, minimum_desired, record=record))
+            if desired:
+                baselines[mods.TARGET] = heating_baseline(snapshot, record)
     if mesh_desired is not None or mesh.TARGET in originals:
         results[mesh.TARGET] = prepare_mesh(snapshot.mesh, mesh_desired, True, full_risk) if restore else prepare_versioned(snapshot, mesh.TARGET, mesh_desired, full_risk)
     if temperature_desired is not None or mesh_temperature.TARGET in originals:
@@ -1725,7 +1848,9 @@ def prepare_all(snapshot, desired, mesh_desired=None, restore=False, full_risk=F
             if restore or choices[path] is False:
                 records.pop(path, None)
             else:
-                if path == screws.PYTHON:
+                if path == mods.TARGET:
+                    records[path] = capture_heating(baselines[path], {name: results[name] for name in mods.FILES}, firmware=firmware)
+                elif path == screws.PYTHON:
                     category = records.get(path, {}).get("fluidd_category")
                     if category is None or fluidd_categories.record_macro(category) != fluidd_categories.MACRO:
                         if snapshot.fluidd_error:
@@ -1783,12 +1908,13 @@ def storage_plan(snapshot, choices, restore=False, *, cleanup_all=False):
     return deferred_storage_view(view, deferred), tuple(retire), moves
 
 
-def difference_all(snapshot, desired, mesh_desired=None, restore=False, full_risk=False, temperature_desired=None, screws_desired=None, update=False, smoothing_desired=None, *, warmup_desired=None, kamp_desired=None, pa_desired=None):
+def difference_all(snapshot, desired, mesh_desired=None, restore=False, full_risk=False, temperature_desired=None, screws_desired=None, update=False, smoothing_desired=None, *, warmup_desired=None, kamp_desired=None, pa_desired=None, minimum_desired=None):
+    desired = heating_desired(snapshot, desired, minimum_desired)
     choices = {mods.TARGET: desired, mesh.TARGET: mesh_desired, mesh_temperature.TARGET: temperature_desired,
                screws.PYTHON: screws_desired, smoothing.TARGET: smoothing_desired, warmup.TARGET: warmup_desired,
                kamp.TARGET: kamp_desired, pa.TARGET: pa_desired}
     snapshot, retire, pending_moves = storage_plan(snapshot, choices, restore)
-    prepared = prepare_all(snapshot, desired, mesh_desired, restore, full_risk, temperature_desired, screws_desired, update, smoothing_desired, warmup_desired=warmup_desired, kamp_desired=kamp_desired, pa_desired=pa_desired)
+    prepared = prepare_all(snapshot, desired, mesh_desired, restore, full_risk, temperature_desired, screws_desired, update, smoothing_desired, warmup_desired=warmup_desired, kamp_desired=kamp_desired, pa_desired=pa_desired, minimum_desired=minimum_desired)
     moves = "".join("Move " + item["source"] + "\n  to " + item["destination"] + "\n" for item in pending_moves)
     deleted = "".join("Delete " + file["path"] + "\n" for pair in retire for file in pair["files"] if file["sha256"] is not None)
     statuses = removal_statuses(snapshot) if not restore and any(c is False for c in choices.values()) else {}
@@ -1829,6 +1955,18 @@ def initial_difference(snapshot, path):
             return data
         return mod_comments.put(data, owner, mod_versions.VERSIONS[owner],
                                 network.device_identity(snapshot.status)[1], filename)
+    if path == mods.TARGET:
+        before = {}
+        for filename in mods.FILES:
+            value = file_snapshot(snapshot, filename)
+            if value is None or value.backup_error:
+                raise ValueError("The heating files or their verified originals are unavailable.")
+            if value.original is None and value.analysis.get("enabled") is not False:
+                raise ValueError("The on-printer original backup is missing: " + filename)
+            before[filename] = value.original if value.original is not None else value.data
+        after = mods.transform_files(before, True, minimum=bool(snapshot.analysis.get("minimum")))
+        return "".join(file_difference(filename, before[filename], stamp(filename, data),
+            "Original " + filename, "Enabled " + filename) for filename, data in after.items()), "Baseline: on-printer originals, or scanned files before the first Apply."
     if path == screws.MOD_ID:
         if snapshot.screws is None or snapshot.mesh is None:
             raise ValueError("The helper files have not been scanned yet.")
@@ -1964,11 +2102,13 @@ def unknown_startup_repair(snapshot, targets):
         return False
 
 
-def apply_many(connection, known_hosts, scanned, desired, mesh_desired, restore, full_risk, progress, temperature_desired=None, screws_desired=None, update=False, smoothing_desired=None, retire_old_backups=False, repair=None, unknown_removals=(), *, warmup_desired=None, kamp_desired=None, pa_desired=None, cleanup_recovery=False):
+def apply_many(connection, known_hosts, scanned, desired, mesh_desired, restore, full_risk, progress, temperature_desired=None, screws_desired=None, update=False, smoothing_desired=None, retire_old_backups=False, repair=None, unknown_removals=(), *, warmup_desired=None, kamp_desired=None, pa_desired=None, cleanup_recovery=False, minimum_desired=None):
     progress("Checking fresh file contents and printer activity…")
     fresh = rescan(connection, known_hosts, scanned, progress)
     if fresh.status is None:
         raise RuntimeError("Cannot verify printer activity: " + fresh.status_error)
+    desired = heating_desired(scanned, desired, minimum_desired)
+    heating_desired(fresh, desired, minimum_desired)
     choices = (desired, mesh_desired, temperature_desired, screws_desired, smoothing_desired, warmup_desired, kamp_desired, pa_desired)
     selected = dict(zip((mods.TARGET, mesh.TARGET, mesh_temperature.TARGET, screws.PYTHON, smoothing.TARGET, warmup.TARGET, kamp.TARGET, pa.TARGET), choices))
     selected.update({path: False for path in unknown_removals})
@@ -2035,6 +2175,8 @@ def apply_many(connection, known_hosts, scanned, desired, mesh_desired, restore,
         scope["kamp_desired"] = kamp_desired
     if pa_desired is not None:
         scope["pa_desired"] = pa_desired
+    if minimum_desired is not None:
+        scope["minimum_desired"] = minimum_desired
     if unknown_removals:
         scope["unknown_removals"] = unknown_removals
     before = prepare_all(scanned, desired, mesh_desired, restore, full_risk, temperature_desired, screws_desired, update, smoothing_desired, **scope)
@@ -2052,7 +2194,7 @@ def apply_many(connection, known_hosts, scanned, desired, mesh_desired, restore,
         old = file_snapshot(scanned, path)
         new = file_snapshot(fresh, path)
         unchanged = (new.sha256 == old.sha256 and new.guards == old.guards) if new.data is None or old.data is None or path in (fluidd_screws.TARGET, mod_versions.TARGET) else (
-            (new.sha256 == old.sha256 and (path != pa.TARGET or new.guards == old.guards)) if path.endswith(".so") or path in fresh.unknown_files or path in (mods.TARGET, screws.PYTHON, screws.CONFIG, screws.LEGACY_CONFIG, smoothing.HOMING.TARGET, warmup.TARGET, pa.TARGET) else (
+            (new.sha256 == old.sha256 and (path != pa.TARGET or new.guards == old.guards)) if path.endswith(".so") or path in fresh.unknown_files or path in (mods.TARGET, mods.SD_TARGET, screws.PYTHON, screws.CONFIG, screws.LEGACY_CONFIG, smoothing.HOMING.TARGET, warmup.TARGET, pa.TARGET) else (
             mesh.stable_digest(new.data) == mesh.stable_digest(old.data)
             and (new.stable_guards or new.guards) == (old.stable_guards or old.guards)
             and new.patterns == old.patterns))
@@ -2314,13 +2456,16 @@ print(json.dumps(all(token in text for token in ("def check_cancel_running(","de
 
 
 def apply(connection, known_hosts, scanned, desired, restore=False, full_risk=False,
-          progress=lambda message: None, mesh_desired=None, temperature_desired=None, screws_desired=None, update=False, smoothing_desired=None, retire_old_backups=False, repair=None, unknown_removals=(), warmup_desired=None, cleanup_recovery=False, kamp_desired=None, pa_desired=None):
+          progress=lambda message: None, mesh_desired=None, temperature_desired=None, screws_desired=None, update=False, smoothing_desired=None, retire_old_backups=False, repair=None, unknown_removals=(), warmup_desired=None, cleanup_recovery=False, kamp_desired=None, pa_desired=None, minimum_desired=None):
+    desired = heating_desired(scanned, desired, minimum_desired)
     require_apply_policy(scanned.status, (desired, mesh_desired, temperature_desired, screws_desired, smoothing_desired, warmup_desired, kamp_desired, pa_desired), restore, update)
     extra = {"warmup_desired": warmup_desired} if warmup_desired is not None else {}
     if kamp_desired is not None:
         extra["kamp_desired"] = kamp_desired
     if pa_desired is not None:
         extra["pa_desired"] = pa_desired
+    if minimum_desired is not None:
+        extra["minimum_desired"] = minimum_desired
     if cleanup_recovery:
         extra["cleanup_recovery"] = True
     return apply_many(connection, known_hosts, scanned, desired, mesh_desired, restore, full_risk,
@@ -2341,6 +2486,15 @@ def fix_issues(connection, known_hosts, scanned, progress=lambda message: None, 
     reinstall_targets = set(reinstall_targets)
     if any(path not in targets or not issues[path].get("reinstall") for path in reinstall_targets):
         raise ValueError("The selected mod could not be verified for reinstallation. Scan again.")
+    customizations = {}
+    if mods.TARGET in reinstall_targets:
+        # Either surviving owned implementation identifies minimum mode when
+        # firmware has restored the other file. Do not depend on old backups.
+        sd = scanned.heating_sd
+        if ((isinstance(scanned.data, bytes) and mods.inspect(scanned.data).get("minimum") is True)
+                or (sd is not None and isinstance(sd.data, bytes)
+                    and mods.SD.inspect(sd.data).get("enabled") is True)):
+            customizations["minimum_desired"] = True
     fields = {mods.TARGET: "desired", mesh.TARGET: "mesh_desired", mesh_temperature.TARGET: "temperature_desired",
               screws.PYTHON: "screws_desired", smoothing.TARGET: "smoothing_desired"}
     if warmup.TARGET in targets or warmup.TARGET in reinstall_targets:
@@ -2368,7 +2522,8 @@ def fix_issues(connection, known_hosts, scanned, progress=lambda message: None, 
         options = {field: True if path in reinstall_targets else None for path, field in fields.items()}
         install_started = True
         installed = apply(connection, known_hosts, cleaned, progress=progress, **options,
-                          repair={"targets": tuple(sorted(reinstall_targets)), "startup_error": startup_error})
+                          repair={"targets": tuple(sorted(reinstall_targets)), "startup_error": startup_error},
+                          **customizations)
     except Exception as error:
         # The cleanup already committed. Never roll old incompatible code back
         # over a successful repair, or claim a failed post-write scan wrote nothing.

@@ -10,6 +10,7 @@ from unittest.mock import patch
 from app import engine, mesh, mesh_temperature, mod_comments, mod_versions, mods, screws, storage
 from app.remote import Connection
 from tests import test_mesh, test_mesh_temperature, test_mods, test_screws
+from tests.test_chamber_minimum import SD_SOURCE
 
 
 SOURCES = {
@@ -23,23 +24,36 @@ STATUS = {"native": {"model": "F008", "modelVersion": "1.1.6.4"}}
 def installed_snapshot():
     files = {}
     for path, original in SOURCES.items():
-        data = mod_versions.enabled(path, original)
+        data = mods.transform(original, True) if path == mods.TARGET else mod_versions.enabled(path, original)
         analysis = {"known": True, "enabled": True, "patchable": True,
                     "label": "Uncursed", "reason": ""}
         files[path] = engine.MeshSnapshot(data, mods.digest(data), analysis,
                                          original, mods.digest(original), original_identity=("F008", "1.1.6.4"))
     heating = files[mods.TARGET]
-    return engine.Snapshot(heating.data, heating.sha256, heating.analysis,
+    current = engine.Snapshot(heating.data, heating.sha256, heating.analysis,
                            heating.original, heating.original_hash, "", STATUS, "",
                            {"history": True}, 0, files[mesh.TARGET],
                            files[mesh_temperature.TARGET], original_identity=("F008", "1.1.6.4"))
+    current.analysis["minimum"] = False
+    current.heating_sd = engine.MeshSnapshot(SD_SOURCE, mods.digest(SD_SOURCE),
+        mods.SD.inspect(SD_SOURCE, SD_SOURCE), SD_SOURCE, mods.digest(SD_SOURCE), original_identity=("F008", "1.1.6.4"))
+    return current
+
+
+def capture_heating(current, *, firmware="1.1.6.4"):
+    for value, filename in ((current, mods.TARGET), (current.heating_sd, mods.SD_TARGET)):
+        value.data = mod_comments.put(value.data, mods.TARGET, mod_versions.VERSIONS[mods.TARGET], firmware, filename)
+        value.sha256 = mods.digest(value.data)
+    return engine.capture_heating({mods.TARGET: SOURCES[mods.TARGET], mods.SD_TARGET: SD_SOURCE},
+                                  engine.heating_current(current), firmware=firmware)
 
 
 def helper_ready_snapshot(stamped=False):
     current = installed_snapshot()
     current.screws = test_screws.snapshot().screws
     if stamped:
-        records = {path: mod_versions.capture(path, original, engine.file_snapshot(current, path).data, firmware="1.1.6.4")
+        records = {path: capture_heating(current) if path == mods.TARGET else
+                   mod_versions.capture(path, original, engine.file_snapshot(current, path).data, firmware="1.1.6.4")
                    for path, original in SOURCES.items()}
         ledger = mod_versions.dump(records)
         current.versions = engine.MeshSnapshot(ledger, mods.digest(ledger),
@@ -215,9 +229,11 @@ class ModVersionTests(unittest.TestCase):
 
     def test_optional_update_can_be_combined_with_removal_without_reenabling_it(self):
         current = installed_snapshot()
-        removal_only = engine.prepare_all(current, False, update=False)
+        with patch.object(mods, "REFERENCE_HASH", mods.digest(SOURCES[mods.TARGET])):
+            removal_only = engine.prepare_all(current, False, update=False)
         self.assertEqual(removal_only, {mods.TARGET: test_mods.SOURCE})
-        combined = engine.prepare_all(current, False, mesh_desired=True, temperature_desired=True, update=True)
+        with patch.object(mods, "REFERENCE_HASH", mods.digest(SOURCES[mods.TARGET])):
+            combined = engine.prepare_all(current, False, mesh_desired=True, temperature_desired=True, update=True)
         self.assertEqual(combined[mods.TARGET], test_mods.SOURCE)
         records = mod_versions.load(combined[mod_versions.TARGET])
         self.assertEqual(set(records), {mesh.TARGET, mesh_temperature.TARGET})
@@ -233,7 +249,7 @@ class ModVersionTests(unittest.TestCase):
         for path in SOURCES:
             self.assertEqual(engine.version_details(current, path), "v0.1.5")
         pending = engine.prepare_all(current, True, mesh_desired=True, temperature_desired=True)
-        self.assertEqual(set(pending), {*SOURCES, mod_versions.TARGET})
+        self.assertEqual(set(pending), {*SOURCES, mods.SD_TARGET, mod_versions.TARGET})
         records = mod_versions.load(pending[mod_versions.TARGET])
         self.assertEqual(set(records), set(SOURCES))
         for path, original in SOURCES.items():
@@ -241,7 +257,8 @@ class ModVersionTests(unittest.TestCase):
                 self.assertEqual(mod_comments.strip(pending[path]), engine.file_snapshot(current, path).data)
                 self.assertEqual(mod_comments.read(pending[path])[path]["version"], mod_versions.VERSIONS[path])
                 self.assertEqual(records[path]["version"], mod_versions.VERSIONS[path])
-                self.assertEqual(mod_versions.undo(pending[path], records[path]), original)
+                owned = records[path]["files"][path] if path == mods.TARGET else records[path]
+                self.assertEqual(mod_versions.undo(pending[path], owned), original)
 
     def test_old_700_mesh_upgrades_instead_of_receiving_a_false_latest_stamp(self):
         old = mesh.transform(test_mesh.SOURCE, True).replace(b'speed: 600', b'speed: 7e2')
@@ -372,20 +389,22 @@ class ModVersionTests(unittest.TestCase):
             current = installed_snapshot()
             # These supplementary tags already exist; enrolling the missing
             # ledger can therefore be a genuinely metadata-only transaction.
-            for path in SOURCES:
+            for path in (*SOURCES, mods.SD_TARGET):
                 value = engine.file_snapshot(current, path)
-                value.data = mod_comments.put(value.data, path, mod_versions.VERSIONS[path], "1.1.6.4", path)
+                owner = mods.TARGET if path == mods.SD_TARGET else path
+                value.data = mod_comments.put(value.data, owner, mod_versions.VERSIONS[owner], "1.1.6.4", path)
                 value.sha256 = mods.digest(value.data)
             paths = {mods.TARGET: harness.py, mesh.TARGET: harness.cfg,
+                     mods.SD_TARGET: harness.root / "virtual_sdcard.py",
                      mesh_temperature.TARGET: harness.root / "gcode_macro.cfg",
                      mod_versions.TARGET: harness.root / "Uncurser_mods.json"}
-            for module in (*(mod_versions.MODULES[path] for path in SOURCES), mod_versions):
+            for module in (*(mod_versions.MODULES[path] for path in SOURCES), mods.SD, mod_versions):
                 local = paths[module.TARGET]
                 paths[module.ORIGINAL] = local.with_suffix(".jsn.Original.txt" if module is mod_versions
-                    else ".ptn.Original.txt" if module is mods else ".cfn.Original.txt")
+                    else ".ptn.Original.txt" if module.TARGET.endswith(".py") else ".cfn.Original.txt")
                 paths[module.MANIFEST] = Path(str(paths[module.ORIGINAL]) + ".json")
-            for path, original in SOURCES.items():
-                value, module = engine.file_snapshot(current, path), mod_versions.MODULES[path]
+            for path, original in {**SOURCES, mods.SD_TARGET: SD_SOURCE}.items():
+                value, module = engine.file_snapshot(current, path), mods.SD if path == mods.SD_TARGET else mod_versions.MODULES[path]
                 paths[path].write_bytes(value.data)
                 paths[module.ORIGINAL].write_bytes(original)
                 manifest = json.dumps(dict(path=path, sha256=mods.digest(original),
@@ -402,7 +421,7 @@ class ModVersionTests(unittest.TestCase):
             for value in (current.mesh, current.mesh_temperature):
                 value.guards = {dependency: dependency_hash}
                 value.patterns = {pattern: members}
-            originals = {path: paths[path].read_bytes() for path in SOURCES}
+            originals = {path: paths[path].read_bytes() for path in (*SOURCES, mods.SD_TARGET)}
             requests = []
 
             class LocalRemote:
@@ -515,7 +534,13 @@ class ModVersionTests(unittest.TestCase):
             documents[module.ORIGINAL] = original
             documents[module.MANIFEST] = json.dumps(dict(path=path, sha256=mods.digest(original),
                 mode=0o644, uid=0, gid=0)).encode()
-            records[path] = mod_versions.capture(path, original, value.data)
+            records[path] = capture_heating(current) if path == mods.TARGET else mod_versions.capture(path, original, value.data)
+            if path == mods.TARGET:
+                documents[path] = current.data
+                documents[mods.SD_TARGET] = current.heating_sd.data
+                documents[mods.SD.ORIGINAL] = SD_SOURCE
+                documents[mods.SD.MANIFEST] = json.dumps(dict(path=mods.SD_TARGET, sha256=mods.digest(SD_SOURCE),
+                    mode=0o644, uid=0, gid=0)).encode()
         documents[mod_versions.TARGET] = mod_versions.dump(records)
         documents[mod_versions.ORIGINAL] = b""
         documents[mod_versions.MANIFEST] = json.dumps(dict(path=mod_versions.TARGET,

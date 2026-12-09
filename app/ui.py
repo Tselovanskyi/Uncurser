@@ -1006,6 +1006,7 @@ class Window(QMainWindow):
         self.snapshot_connection = None
         self.ignored_mods = set()
         self.staged = None
+        self.minimum_staged = None
         self.mesh_staged = None
         self.temperature_staged = None
         self.screws_staged = None
@@ -1170,8 +1171,27 @@ class Window(QMainWindow):
         heat_layout.addWidget(label("<ul><li>Start bed and chamber heating (if used) before homing or pre-print calibration for every print."
                                "<br>This will heat everything up even before the initial homing begins.</li>"
                                "<li>Doesn't affect manually triggered homing.</li></ul>", wrap=True))
-        added_lines = sum(insertion.marked.count("\n") for insertion in mods.INSERTIONS)
-        self.heat_details = ModFilesButton(file_summary(modified=1) + f" · {added_lines} added lines",
+        minimum_row = QHBoxLayout()
+        self.minimum_label = label("Use minimum chamber temperature")
+        minimum_row.addWidget(self.minimum_label, 1)
+        minimum_control = QVBoxLayout()
+        minimum_control.setSpacing(2)
+        self.minimum_pending = label("Pending", "muted")
+        self.minimum_pending.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        minimum_size = self.minimum_pending.sizePolicy()
+        minimum_size.setRetainSizeWhenHidden(True)
+        self.minimum_pending.setSizePolicy(minimum_size)
+        minimum_control.addWidget(self.minimum_pending)
+        self.minimum_toggle = Switch()
+        self.minimum_toggle.setAccessibleName(self.minimum_label.text())
+        self.minimum_toggle.toggled.connect(self.stage_minimum_toggle)
+        minimum_control.addWidget(self.minimum_toggle, alignment=Qt.AlignmentFlag.AlignHCenter)
+        minimum_row.addLayout(minimum_control)
+        heat_layout.addLayout(minimum_row)
+        self.minimum_description = label("Wait for the minimum chamber temperature before homing and calibration; "
+                                         "keep heating toward the target during printing.", wrap=True)
+        heat_layout.addWidget(self.minimum_description)
+        self.heat_details = ModFilesButton(file_summary(modified=2),
                                    lambda: self.show_mod_code(mods.TARGET))
         self.heat_details.setObjectName("modDetails")
         self.heat_details.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1879,6 +1899,9 @@ class Window(QMainWindow):
             return
 
         def fixed(result):
+            if (mods.TARGET in targets and mods.TARGET not in reinstall_targets and self.staged is not True
+                    and ui_checks.check(result["snapshot"], "removals").get(mods.TARGET, {}).get("present") is False):
+                self.minimum_staged = None
             self.receive_scan(result["snapshot"], connection, review=False)
             self.apply_button.setToolTip(result["message"])
             if result.get("repair_error"):
@@ -2039,7 +2062,17 @@ class Window(QMainWindow):
         self.refresh()
 
     def stage_toggle(self, value):
+        if not value:
+            self.minimum_staged = None
         self.stage_mod_toggle(mods.TARGET, "staged", value)
+
+    def stage_minimum_toggle(self, value):
+        if (self.snapshot is None or not self.connected or self.busy or self.restore_pending
+                or not self.toggle.isChecked() or not self.minimum_toggle.isEnabled()
+                or ui_checks.check(self.snapshot, "issues") or self.snapshot.recovery):
+            return
+        self.minimum_staged = bool(value)
+        self.refresh()
 
     def stage_mesh_toggle(self, value):
         self.stage_mod_toggle(mesh.TARGET, "mesh_staged", value)
@@ -2082,6 +2115,7 @@ class Window(QMainWindow):
             self.plan_task.cancelled.set()
             self.plan_task = None
         self.staged = None
+        self.minimum_staged = None
         self.mesh_staged = None
         self.temperature_staged = None
         self.screws_staged = None
@@ -2181,6 +2215,8 @@ class Window(QMainWindow):
             options["kamp_desired"] = self.kamp_staged
         if self.pa_staged is not None:
             options["pa_desired"] = self.pa_staged
+        if self.minimum_staged is not None:
+            options["minimum_desired"] = self.minimum_staged
         key = (id(self.snapshot), self.snapshot_connection, self.policy, tuple(options.items()))
         if key != self.plan_key:
             self.plan_key, self.plan_result = key, None
@@ -2239,6 +2275,9 @@ class Window(QMainWindow):
         removals = ui_checks.check(snapshot, "removals")
         issues = ui_checks.check(snapshot, "issues")
         issues_found = bool(issues or (snapshot and snapshot.recovery))
+        minimum_applied = bool(snapshot and snapshot.analysis.get("minimum"))
+        if not issues_found and self.minimum_staged is not None and self.minimum_staged == minimum_applied:
+            self.minimum_staged = None
         for path, field, name in MOD_CONTROLS:
             value = engine.mod_snapshot(snapshot, path) if snapshot else None
             removal = removals.get(path, {})
@@ -2263,6 +2302,8 @@ class Window(QMainWindow):
                    mesh_temperature.TARGET: self.temperature_staged, screws.PYTHON: self.screws_staged,
                    smoothing.TARGET: self.smoothing_staged, warmup.TARGET: self.warmup_staged,
                    kamp.TARGET: self.kamp_staged, pa.TARGET: self.pa_staged}
+        if self.minimum_staged is not None:
+            choices[mods.TARGET] = True
         update_statuses = ui_checks.check(snapshot, "updates")
         outdated_paths = engine.outdated_mods(snapshot, update_statuses, issues)
         update_targets = {path for path in outdated_paths if choices.get(path) is not False} if not self.restore_pending else set()
@@ -2336,6 +2377,8 @@ class Window(QMainWindow):
             changed = (path in restore_paths or (path in update_paths and staged is not False)
                        or (staged is not None and staged != applied)
                        or (staged is False and removal.get("present") and removal.get("available")))
+            if path == mods.TARGET and self.minimum_staged is not None:
+                changed = True
             any_changed |= changed
             pending.setVisible(bool(changed))
             pending.setToolTip("Restore the initial on-printer original" if path in restore_paths else
@@ -2356,6 +2399,18 @@ class Window(QMainWindow):
                 version = ui_checks.check(snapshot, ("version", path)) if snapshot and applied is True else ""
                 files.setText(text + (" · " + version if version else ""))
                 files.set_outdated(path in outdated_paths)
+        minimum_enabled = self.toggle.isChecked() and not self.restore_pending
+        self.minimum_toggle.applied = minimum_enabled and minimum_applied
+        self.minimum_toggle.blockSignals(True)
+        self.minimum_toggle.setChecked(minimum_enabled and (self.minimum_staged if self.minimum_staged is not None else minimum_applied))
+        self.minimum_toggle.blockSignals(False)
+        self.minimum_toggle.update()
+        minimum_access = bool(minimum_enabled and self.toggle.isEnabled()
+                              and snapshot and snapshot.analysis.get("patchable") and not snapshot.backup_error)
+        self.minimum_toggle.setEnabled(minimum_access)
+        self.minimum_label.setEnabled(minimum_access)
+        self.minimum_description.setEnabled(minimum_access)
+        self.minimum_pending.setVisible(self.minimum_staged is not None)
         self.heat_details.setEnabled(self.connected)
         self.mesh_details.setEnabled(self.connected)
         self.temperature_details.setEnabled(self.connected)
@@ -2395,7 +2450,7 @@ class Window(QMainWindow):
                                            and not self.busy and not mandatory_updates and not issues_found))
         self.update_control.setToolTip("Updates are required when enabling another mod." if mandatory_updates
             else "Update active outdated mods in the same Apply batch; mods turned off will be removed instead.")
-        self.cancel_button.setEnabled(not self.busy and (self.staged is not None or self.mesh_staged is not None or self.temperature_staged is not None or self.screws_staged is not None or self.smoothing_staged is not None or self.warmup_staged is not None or self.kamp_staged is not None or self.pa_staged is not None or self.restore_pending or self.update_active))
+        self.cancel_button.setEnabled(not self.busy and (self.staged is not None or self.minimum_staged is not None or self.mesh_staged is not None or self.temperature_staged is not None or self.screws_staged is not None or self.smoothing_staged is not None or self.warmup_staged is not None or self.kamp_staged is not None or self.pa_staged is not None or self.restore_pending or self.update_active))
         self.original_button.setEnabled(bool(self.connected and snapshot and not self.busy
                                              and (ui_checks.check(snapshot, ("restore", self.policy == "all"))
                                                   or remove_all_targets(snapshot)[0])))
@@ -2425,7 +2480,8 @@ class Window(QMainWindow):
             diff = engine.difference_all(self.snapshot, self.staged, self.mesh_staged, self.restore_pending, self.policy == "all", self.temperature_staged, self.screws_staged, update=self.update_active, smoothing_desired=self.smoothing_staged,
                                          **({"warmup_desired": self.warmup_staged} if self.warmup_staged is not None else {}),
                                          **({"kamp_desired": self.kamp_staged} if self.kamp_staged is not None else {}),
-                                         **({"pa_desired": self.pa_staged} if self.pa_staged is not None else {}))
+                                         **({"pa_desired": self.pa_staged} if self.pa_staged is not None else {}),
+                                         **({"minimum_desired": self.minimum_staged} if self.minimum_staged is not None else {}))
         except (ValueError, SyntaxError) as error:
             QMessageBox.warning(self, "Cannot prepare changes", str(error))
             return
@@ -2526,9 +2582,11 @@ class Window(QMainWindow):
         warmup_desired = self.warmup_staged
         kamp_desired = self.kamp_staged
         pa_desired = self.pa_staged
+        minimum_desired = self.minimum_staged
         update = self.update_active
         def applied(result):
             self.staged = None
+            self.minimum_staged = None
             self.mesh_staged = None
             self.temperature_staged = None
             self.screws_staged = None
@@ -2550,7 +2608,8 @@ class Window(QMainWindow):
                                                    smoothing_desired=smoothing_desired,
                                                    **({"warmup_desired": warmup_desired} if warmup_desired is not None else {}),
                                                     **({"kamp_desired": kamp_desired} if kamp_desired is not None else {}),
-                                                    **({"pa_desired": pa_desired} if pa_desired is not None else {})), applied)
+                                                     **({"pa_desired": pa_desired} if pa_desired is not None else {}),
+                                                     **({"minimum_desired": minimum_desired} if minimum_desired is not None else {})), applied)
 
     def show_write_success(self):
         dialog = QDialog(self)
@@ -2648,7 +2707,7 @@ class Window(QMainWindow):
         if self.busy and not self.scanning:
             QMessageBox.information(self, "Write in progress", "Wait for the printer files to finish writing before closing the app.")
             event.ignore()
-        elif self.staged is not None or self.mesh_staged is not None or self.temperature_staged is not None or self.screws_staged is not None or self.smoothing_staged is not None or self.warmup_staged is not None or self.kamp_staged is not None or self.pa_staged is not None or self.restore_pending:
+        elif self.staged is not None or self.minimum_staged is not None or self.mesh_staged is not None or self.temperature_staged is not None or self.screws_staged is not None or self.smoothing_staged is not None or self.warmup_staged is not None or self.kamp_staged is not None or self.pa_staged is not None or self.restore_pending:
             dialog = QMessageBox(QMessageBox.Icon.Question, "Discard pending edits?",
                                 "Close without applying your pending edits?",
                                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, self)

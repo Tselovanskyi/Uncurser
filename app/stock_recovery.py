@@ -64,18 +64,31 @@ def owned_record(path, data, reference, entry, normalized=(), *, owner=None):
 
 
 def early(files, stock, entries):
-    path = mods.TARGET
-    data, reference = current_data(files, path), _baseline(stock, path)
-    if reference is None:
-        raise ValueError("The firmware's early-heating module is missing.")
-    base, applied = mods.strip_mod(data)
-    _, native = mods.strip_mod(reference)
-    if native:
-        return {path: data}, False
-    mods.transform(reference, True)  # Verify the current firmware's native anchors.
-    normalized = mods.transform(base, True)
-    owned_record(path, data, reference, entries.get(path), (normalized,))
-    return {path: base}, applied
+    result, present = {}, False
+    for module in (mods, mods.SD):
+        path = module.TARGET
+        # Historical single-file records never own the SD module.
+        if path == mods.SD_TARGET and path not in entries and (entries or path not in files):
+            continue
+        data = current_data(files, path, absent=True)
+        if data is None:
+            result[path] = None
+            continue
+        reference = _baseline(stock, path)
+        if reference is None:
+            raise ValueError("The firmware's heating source is missing: " + path)
+        if path in entries:
+            base = recorded_undo(data, reference, entries[path], mods.TARGET)
+        else:
+            _, native = module.strip_mod(reference)
+            if native:
+                result[path] = data  # Never remove code adopted by the firmware.
+                continue
+            module.transform(reference, True)  # Verify current native anchors.
+            base, _ = module.strip_mod(data)
+        result[path] = base
+        present |= base != data
+    return result, present
 
 
 def bed_mesh(files, stock, entries, *, partial=False):
@@ -212,7 +225,7 @@ def recorded_undo(data, reference, entry, owner):
         elif (text.count(after) == 0 and mod_versions.optional_metadata_change(change, owner)
               and owner not in mod_comments.read(text.encode("utf-8"))):
             continue
-        elif text.count(after) == 0 and before and text.count(before) == 1 and stock_text.count(before) == 1:
+        elif mod_versions.restored_region(text, before, after, stock_text):
             continue
         else:
             raise ValueError("The owned code was edited or is ambiguously incomplete.")
@@ -323,8 +336,16 @@ def header_plan(files, path, stock=None, *, identity=None):
     if not headers:
         raise ValueError("Verified uninstall instructions and source comments are missing.")
     stamp = headers[0]
+    legacy_heat = (path == mods.TARGET
+                   and mod_versions.version(stamp["version"]) <= mod_versions.version("0.1.16")
+                   and mods.inspect(current_data(clean, path)).get("minimum") is False
+                   and (current_data(clean, mods.SD_TARGET, absent=True) is None
+                        or mods.SD.inspect(current_data(clean, mods.SD_TARGET)).get("enabled") is False)
+                   and not any(mods.TARGET in mod_comments.read(current_data(files, filename))
+                               for filename in scope if filename != mods.TARGET
+                               and current_data(files, filename, absent=True) is not None))
     if (any(value != stamp for value in headers)
-            or (path != screws.PYTHON and stamp["version"] != mod_versions.VERSIONS[path])):
+            or (path != screws.PYTHON and stamp["version"] != mod_versions.VERSIONS[path] and not legacy_heat)):
         raise ValueError("Source comments have conflicting or unsupported mod revisions.")
     if identity is None:
         current = (stock or {}).get("identity", {})
@@ -376,10 +397,12 @@ def header_plan(files, path, stock=None, *, identity=None):
         result, _ = helper(clean, baseline, {}, partial=True)
     elif path == pa.TARGET:
         result, _ = adaptive_pa(clean, baseline, {})
+    elif path == mods.TARGET:
+        result, _ = early(clean, baseline, {})
     elif current_data(clean, path, absent=True) is None:
         result = {path: None}
     else:
-        operation = {mods.TARGET: early, mesh.TARGET: bed_mesh,
+        operation = {mesh.TARGET: bed_mesh,
                      mesh_temperature.TARGET: temperature, warmup.TARGET: chamber}[path]
         result, _ = operation(clean, baseline, {}, **({"partial": True} if path == mesh.TARGET else {}))
     for filename, data in result.items():

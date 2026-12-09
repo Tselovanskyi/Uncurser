@@ -1,7 +1,7 @@
 """Classify current mod compatibility without writing or trusting old scan flags."""
 from dataclasses import replace
 
-from . import fluidd_screws, mesh, mod_versions, mods, network, pa, screws, smoothing
+from . import fluidd_screws, mesh, mod_comments, mod_versions, mods, network, pa, screws, smoothing
 from .stock_recovery import current_data, stock_data
 
 
@@ -134,6 +134,20 @@ def eligible(snapshot, issues):
                         for filename in scope}
             if path == screws.PYTHON:
                 enabled = _helper(engine, snapshot, files, reference, baseline)
+            elif path == mods.TARGET:
+                for module in (mods, mods.SD):
+                    filename = module.TARGET
+                    _inspect(module, reference[filename], reference[filename], native=True)
+                    value = files[filename]
+                    retired = any(pair["target"] == filename for pair in snapshot.storage_cleanup)
+                    original = value.original if not retired and not value.backup_error and value.original_identity == identity else None
+                    _inspect(module, baseline[filename], original)
+                native = mods.transform_files(reference, True)
+                enabled = mods.transform_files(baseline, True)
+                for before, after in ((reference, native), (baseline, enabled)):
+                    for filename, data in after.items():
+                        after[filename] = mod_comments.put(data, path, mod_versions.VERSIONS[path], identity[1], filename)
+                    engine.capture_heating(before, after, firmware=identity[1])
             elif path == pa.TARGET:
                 # Only this mod's native ABI dependencies participate in its
                 # reinstall eligibility; unrelated mod files remain untouched.

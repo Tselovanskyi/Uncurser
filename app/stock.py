@@ -9,7 +9,7 @@ from . import fluidd_screws, kamp, mesh, mesh_temperature, mods, network, pa, sc
 INIT = "/rom/etc/init.d/klipper"
 _TOOLS = ("/usr/bin/get_sn_mac.sh", "/usr/bin/keybox", "/usr/sbin/fw_printenv", "/etc/fw_env.config")
 _CONFIGS = ("printer.cfg", "gcode_macro.cfg", "sensorless.cfg", "screws_tilt_adjust.cfg")
-_COMMON = (mods.TARGET, smoothing.HOMING.TARGET, warmup.TARGET, kamp.TARGET, screws.PYTHON, screws.CONFIG,
+_COMMON = (*mods.FILES, smoothing.HOMING.TARGET, warmup.TARGET, kamp.TARGET, screws.PYTHON, screws.CONFIG,
            fluidd_screws.TARGET, fluidd_screws.INDEX, *pa.FILES, *pa.DEPENDENCIES)
 _CONFIG_ROOT = "/mnt/UDISK/printer_data/config/"
 _EXTRA_ROOTS = (_CONFIG_ROOT, "/usr/share/klipper/klippy/extras/", "/usr/share/fluidd/assets/")

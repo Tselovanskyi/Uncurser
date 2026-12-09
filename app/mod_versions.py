@@ -14,8 +14,10 @@ LEGACY_TARGETS = frozenset((mods.TARGET, mesh.TARGET, mesh_temperature.TARGET))
 # Historical release versions, not the current app version. Change only when
 # the corresponding code/configuration installed on the printer changes.
 HELPER_CONFIG_REVISION = "0.1.15"
+HEATING_FILES_REVISION = "0.1.19"
 VERSIONS = {module: "0.1.16" for module in
             (mods.TARGET, mesh.TARGET, mesh_temperature.TARGET, screws.PYTHON, smoothing.TARGET, warmup.TARGET)}
+VERSIONS[mods.TARGET] = HEATING_FILES_REVISION
 VERSIONS[screws.PYTHON] = "0.1.17"
 VERSIONS[kamp.TARGET] = "0.1.18"
 VERSIONS[pa.TARGET] = "0.1.18"
@@ -41,6 +43,10 @@ def file_scope(path, record=None):
     revision = version(record.get("version"))
     if "firmware" in record:
         validate_firmware(record["firmware"])
+    if (path == mods.TARGET and revision < version(HEATING_FILES_REVISION)
+            and "undo" in record and "files" not in record):
+        entry(record)
+        return (path,)
     if len(current) == 1:
         return current
     files = record.get("files")
@@ -276,7 +282,8 @@ def load(data):
                 raise ValueError("Unexpected Fluidd category uninstall record.")
             fluidd_categories.validate_record(record["fluidd_category"])
             optional.add("fluidd_category")
-        if len(FILES[path]) == 1:
+        scope = file_scope(path, record)
+        if len(scope) == 1:
             operation = "binary_undo" if getattr(MODULES.get(path), "BINARY", False) else "undo"
             if set(record) != {"version", operation} | optional:
                 raise ValueError("Invalid single-file mod record.")
@@ -285,7 +292,6 @@ def load(data):
             files = record.get("files")
             if set(record) != {"version", "files"} | optional or not isinstance(files, dict):
                 raise ValueError("The mod uninstall record does not cover its registered files.")
-            scope = file_scope(path, record)
             added = (screws.PYTHON, screws.LEGACY_CONFIG) if path == screws.PYTHON and screws.LEGACY_CONFIG in scope else ADDED_FILES[path]
             for filename, entry in files.items():
                 if not isinstance(entry, dict):
@@ -342,6 +348,16 @@ def optional_metadata_change(change, owner):
     return _added_header(change) == owner
 
 
+def restored_region(text, before, after, reference):
+    """Recognize a reverted region without accepting an edited mod wrapper."""
+    if (not before or text.count(after) or text.count(before) != 1
+            or reference.count(before) != 1):
+        return False
+    # Native context can survive inside an edited addition, even without markers.
+    return not any(line.strip() and line in text and line not in before and line not in reference
+                   for line in after.splitlines(keepends=True))
+
+
 def created_matches(data, recorded, owner):
     """Only the recorded owner's supplementary comment may be absent."""
     expected = recorded.encode("utf-8")
@@ -361,20 +377,21 @@ def undo_files(path, current, record):
     if set(current) != set(file_scope(path, record)):
         raise ValueError("All mod files must be read before uninstalling it.")
     result = {}
-    for filename, entry in record["files"].items():
+    files = record["files"] if "files" in record else {path: entry(record)}
+    for filename, owned in files.items():
         data = current[filename]
-        if "created_binary" in entry:
-            if data is not None and not created_binary_matches(data, entry["created_binary"]):
+        if "created_binary" in owned:
+            if data is not None and not created_binary_matches(data, owned["created_binary"]):
                 raise ValueError("An added native helper differs from its uninstall record: " + filename)
             result[filename] = None
-        elif "created" in entry:
-            if not created_matches(data, entry["created"], path):
+        elif "created" in owned:
+            if not created_matches(data, owned["created"], path):
                 raise ValueError("An added mod file differs from its uninstall record: " + filename)
             result[filename] = None
         else:
             if data is None:
                 raise ValueError("A modified mod file is missing: " + filename)
-            result[filename] = undo(data, entry)
+            result[filename] = undo(data, owned)
     return result
 
 
