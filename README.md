@@ -1,7 +1,7 @@
 
 # [Download UNCURSER](https://github.com/Tselovanskyi/Uncurser/releases/latest)  
 
-### Portable Windows app for ~~uncursing~~ improving your 3d printer firmware.
+### Portable Windows app for ~~uncursing~~ improving your K2+ printer firmware.
 You might need to enable Root access on your printer.
 
 Currently supports Creality K2 Plus firmware 1.1.6.4 and 1.1.7.0. Tested only with the latest Orca.
