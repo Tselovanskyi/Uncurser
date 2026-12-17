@@ -30,6 +30,7 @@ class UnknownModUiTests(unittest.TestCase):
         records[UNKNOWN] = {"version": "0.2.0", "files": {mods.TARGET: {"undo": [
             {"before": "other_value = 1\n", "after": "other_value = 2\n"}]}}}
         source.files[mods.TARGET] = test_mod_versions.SOURCES[mods.TARGET] + b"other_value = 2\n"
+        source.files[mods.SD_TARGET] = test_mod_versions.SD_SOURCE
         source.files[mods.ORIGINAL] = b"damaged original backup\n"
         source.files[mod_versions.TARGET] = mod_versions.dump(records)
         if damaged_ledger:

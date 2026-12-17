@@ -153,7 +153,9 @@ class FixReinstallTests(unittest.TestCase):
         records = mod_versions.load(base64.b64decode(item["data"]))
         self.assertEqual(records[mesh.TARGET], retained)
         self.assertEqual(records[mods.TARGET]["version"], mod_versions.VERSIONS[mods.TARGET])
-        self.assertEqual(mod_versions.undo(engine.prepare_all(cleaned, True)[mods.TARGET], records[mods.TARGET]), cleaned.data)
+        prepared = engine.prepare_all(cleaned, True)
+        self.assertEqual(mod_versions.undo_files(mods.TARGET, {path: prepared[path] for path in mods.FILES},
+                                                 records[mods.TARGET]), engine.heating_current(cleaned))
         self.assertEqual(item["recovery"], "records")
         self.assertEqual(item["record_targets"], [mods.TARGET])
         self.assertIsNone(item["original_hash"])

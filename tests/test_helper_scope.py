@@ -33,7 +33,7 @@ class HelperScopeTests(unittest.TestCase):
         replacements = {mesh.TARGET: [("", "helper include\n")],
                         fluidd_screws.TARGET: [("original dialog\n", "changed dialog\n")]}
         record = mod_versions.capture_files(screws.PYTHON, baseline, installed, replacements)
-        self.assertEqual(record["version"], "0.1.15")
+        self.assertEqual(record["version"], mod_versions.VERSIONS[screws.PYTHON])
         self.assertEqual(set(record["files"]), set(mod_versions.FILES[screws.PYTHON]))
         self.assertNotIn(screws.LEGACY_CONFIG, record["files"])
         self.assertEqual(mod_versions.undo_files(screws.PYTHON, installed, record), baseline)

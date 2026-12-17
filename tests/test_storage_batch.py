@@ -44,7 +44,7 @@ class StorageBatchTests(unittest.TestCase):
         return {"source": str(source), "destination": str(destination), "source_hash": digest(data),
                 "destination_hash": digest(destination.read_bytes()) if destination.exists() else None, "attrs": self.attrs(source)}
 
-    def run_request(self, request, *, replace=None, link=None, unlink=None):
+    def run_request(self, request, *, replace=None, link=None, unlink=None, output=None):
         native_open = os.open
         def portable_open(path, flags, *args, **kwargs):
             if Path(path).is_dir():
@@ -52,7 +52,7 @@ class StorageBatchTests(unittest.TestCase):
             if args and os.name == "nt" and args[0] == 0o444:
                 args = (0o666, *args[1:])
             return native_open(path, flags, *args, **kwargs)
-        output = io.StringIO()
+        output = output or io.StringIO()
         with patch("sys.stdin", io.StringIO(json.dumps(request))), contextlib.redirect_stdout(output), \
                 patch("os.open", portable_open), patch("os.fsync", lambda fd: None), \
                 patch("os.fchown", lambda *args: None, create=True), patch("os.fchmod", lambda *args: None, create=True), \
@@ -142,6 +142,18 @@ class StorageBatchTests(unittest.TestCase):
         self.assertEqual(path.read_bytes(), b"value = 2\n")
         self.assertEqual(result["saved"], [str(path)])
         self.assertTrue(all(Path(move["destination"]).exists() and not Path(move["source"]).exists() for move in request["moves"]))
+        self.assert_no_candidates()
+
+    def test_lost_ssh_reader_does_not_roll_back_a_committed_apply(self):
+        class ClosedPipe(io.StringIO):
+            def write(self, text):
+                raise BrokenPipeError("SSH closed")
+            def getvalue(self):
+                return "null"
+        request, path = self.normal_request()
+        self.run_request(request, output=ClosedPipe())
+        self.assertEqual(path.read_bytes(), b"value = 2\n")
+        self.assertTrue(all(not Path(move["source"]).exists() for move in request["moves"]))
         self.assert_no_candidates()
 
     def test_cleanup_failure_restores_deleted_legacy_metadata_and_normal_patch(self):

@@ -4,8 +4,9 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from app import config_blocks, fluidd_screws, mesh, mesh_temperature, mod_versions, mods, removal, screws, smoothing
+from app import config_blocks, fluidd_screws, mesh, mesh_temperature, mod_versions, mods, removal, screws, smoothing, warmup
 from tests import test_mesh, test_mesh_temperature, test_mods
+from tests.test_chamber_minimum import SD_SOURCE
 
 
 def snapshot(data, original=None, *, absent=False):
@@ -15,7 +16,7 @@ def snapshot(data, original=None, *, absent=False):
 
 
 def single(before="value = 1\n", after="value = 2\n"):
-    return {"version": mod_versions.VERSIONS[mods.TARGET], "undo": [{"before": before, "after": after}]}
+    return {"version": mod_versions.VERSIONS[warmup.TARGET], "undo": [{"before": before, "after": after}]}
 
 
 def helper(legacy=False):
@@ -38,12 +39,12 @@ class RemovalTests(unittest.TestCase):
     def test_recorded_removal_uses_stored_code_and_preserves_unrelated_edits(self):
         original = b"value = 1\n"
         current = b"# new firmware or user edit\nvalue = 2\n"
-        files = {mods.TARGET: snapshot(current, original)}
-        with patch.object(mods, "transform", side_effect=AssertionError("current template used")):
-            result = removal.inspect(files, {mods.TARGET: single()})[mods.TARGET]
+        files = {warmup.TARGET: snapshot(current, original)}
+        with patch.object(warmup, "transform", side_effect=AssertionError("current template used")):
+            result = removal.inspect(files, {warmup.TARGET: single()})[warmup.TARGET]
         self.assertTrue(result["available"], result)
-        self.assertEqual(result["files"], {mods.TARGET: b"# new firmware or user edit\nvalue = 1\n"})
-        self.assertEqual(files[mods.TARGET].data, current)
+        self.assertEqual(result["files"], {warmup.TARGET: b"# new firmware or user edit\nvalue = 1\n"})
+        self.assertEqual(files[warmup.TARGET].data, current)
 
     def test_partial_firmware_reset_skips_reverted_region_and_removes_retained_region(self):
         original_cfg = b"[gcode_macro HOME]\ngcode:\n  STOCK\n"
@@ -61,17 +62,17 @@ class RemovalTests(unittest.TestCase):
     def test_edited_duplicated_missing_or_ambiguously_absent_owned_code_blocks_mod(self):
         for data in (b"value = 3\n", b"value = 2\nvalue = 2\n", b"value = 1\nvalue = 1\n", None):
             with self.subTest(data=data):
-                result = removal.inspect({mods.TARGET: snapshot(data, b"value = 1\n")}, {mods.TARGET: single()})[mods.TARGET]
+                result = removal.inspect({warmup.TARGET: snapshot(data, b"value = 1\n")}, {warmup.TARGET: single()})[warmup.TARGET]
                 self.assertFalse(result["available"])
                 self.assertEqual(result["files"], {})
 
     def test_absent_insertion_requires_whole_original_match(self):
         record = single("", "# owned insertion\n")
         original = b"value = 1\n"
-        result = removal.inspect({mods.TARGET: snapshot(original, original)}, {mods.TARGET: record})[mods.TARGET]
+        result = removal.inspect({warmup.TARGET: snapshot(original, original)}, {warmup.TARGET: record})[warmup.TARGET]
         self.assertTrue(result["available"])
-        self.assertEqual(result["files"][mods.TARGET], original)
-        result = removal.inspect({mods.TARGET: snapshot(original + b"# changed\n", original)}, {mods.TARGET: record})[mods.TARGET]
+        self.assertEqual(result["files"][warmup.TARGET], original)
+        result = removal.inspect({warmup.TARGET: snapshot(original + b"# changed\n", original)}, {warmup.TARGET: record})[warmup.TARGET]
         self.assertFalse(result["available"])
 
     def test_cfg_generated_calibration_is_preserved_and_ignored_for_original_match(self):
@@ -99,7 +100,7 @@ class RemovalTests(unittest.TestCase):
             else:
                 value.original_absent = True
             with self.subTest(fault=fault):
-                result = removal.inspect({mods.TARGET: value}, {mods.TARGET: single()})[mods.TARGET]
+                result = removal.inspect({warmup.TARGET: value}, {warmup.TARGET: single()})[warmup.TARGET]
                 self.assertFalse(result["available"])
                 self.assertIn("original", result["reason"].lower())
 
@@ -157,8 +158,12 @@ class RemovalTests(unittest.TestCase):
                                      (mesh_temperature.TARGET, mesh_temperature, test_mesh_temperature.SOURCE)):
             reference = mods.digest(source) if module is mods else module.fingerprint(source)
             with self.subTest(path=path), patch.object(module, "REFERENCE_HASH", reference):
-                installed = mod_versions.enabled(path, source)
-                result = removal.inspect({path: snapshot(installed, source)}, {})[path]
+                # The shipped v0.1.5 heating mod changed only pause_resume.py.
+                installed = mods.transform(source, True) if module is mods else mod_versions.enabled(path, source)
+                files = {path: snapshot(installed, source)}
+                if module is mods:
+                    files[mods.SD_TARGET] = snapshot(SD_SOURCE, SD_SOURCE)
+                result = removal.inspect(files, {})[path]
                 self.assertTrue(result["available"], result)
                 self.assertEqual(result["files"][path], source)
         files = {mesh.TARGET: snapshot(config_blocks.SCREWS_INCLUDE.encode() + b"[printer]\n"),
@@ -170,11 +175,11 @@ class RemovalTests(unittest.TestCase):
             self.assertIn("Unknown installed mod version", results[path]["reason"])
 
     def test_bad_records_or_storage_metadata_block_removal_without_using_templates(self):
-        files = {mods.TARGET: snapshot(b"value = 2\n", b"value = 1\n")}
+        files = {warmup.TARGET: snapshot(b"value = 2\n", b"value = 1\n")}
         invalid = single()
         invalid["undo"][0]["execute"] = "not executable"
-        for records, error in (({mods.TARGET: invalid}, ""), ({mods.TARGET: single()}, "Storage copies conflict")):
-            result = removal.inspect(files, records, metadata_error=error)[mods.TARGET]
+        for records, error in (({warmup.TARGET: invalid}, ""), ({warmup.TARGET: single()}, "Storage copies conflict")):
+            result = removal.inspect(files, records, metadata_error=error)[warmup.TARGET]
             self.assertFalse(result["available"])
             self.assertEqual(result["files"], {})
             self.assertTrue(result["reason"])
@@ -197,8 +202,10 @@ class RemovalTests(unittest.TestCase):
             result = removal.inspect(files, {screws.PYTHON: record})[screws.PYTHON]
             self.assertFalse(result["available"])
             self.assertEqual(result["files"], {})
-        with patch.object(mods, "inspect", side_effect=SyntaxError("malformed printer file")):
-            result = removal.inspect({mods.TARGET: snapshot(b"malformed")}, {})[mods.TARGET]
+        # Owned heating markers make an unparsable file count as present.
+        with patch.object(mods, "inspect", side_effect=SyntaxError("malformed printer file")), \
+                patch.object(mods, "inspect_files", side_effect=SyntaxError("malformed printer file")):
+            result = removal.inspect({mods.TARGET: snapshot(b"malformed\n_uncursed_preheat = 1\n")}, {})[mods.TARGET]
             self.assertTrue(result["present"])
             self.assertFalse(result["available"])
 

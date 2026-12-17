@@ -1,4 +1,5 @@
 """Focused version/undo and restoration checks with synthetic local files."""
+import contextlib
 import base64
 import copy
 import json
@@ -46,6 +47,18 @@ def capture_heating(current, *, firmware="1.1.6.4"):
         value.sha256 = mods.digest(value.data)
     return engine.capture_heating({mods.TARGET: SOURCES[mods.TARGET], mods.SD_TARGET: SD_SOURCE},
                                   engine.heating_current(current), firmware=firmware)
+
+
+def capture_record(current, path, original=None, *, firmware=None):
+    """Capture a current-format record; heating owns both of its stamped files."""
+    if path == mods.TARGET:
+        record = capture_heating(current, firmware=firmware or "1.1.6.4")
+        if firmware is None:
+            record.pop("firmware")
+        return record
+    original = SOURCES[path] if original is None else original
+    return mod_versions.capture(path, original, engine.file_snapshot(current, path).data,
+                                **({"firmware": firmware} if firmware else {}))
 
 
 def helper_ready_snapshot(stamped=False):
@@ -439,7 +452,7 @@ class ModVersionTests(unittest.TestCase):
                         document["path"] = mod_versions.TARGET
                         data = json.dumps(document).encode()
                     return {"data": data, "sha256": mods.digest(data)}
-                def python(self, script, request=None):
+                def python(self, script, request=None, **_):
                     if request is None:
                         if "def check_cancel_running(" in script:
                             return True
@@ -559,7 +572,7 @@ class ModVersionTests(unittest.TestCase):
             def read(self, path):
                 data = documents.get(path)
                 return None if data is None else {"data": data, "sha256": mods.digest(data)}
-            def python(self, script, request=None):
+            def python(self, script, request=None, **_):
                 if script == engine.CONFIG_TREE:
                     return tree
                 if script == storage._RECOVERY_COPIES:
@@ -567,6 +580,8 @@ class ModVersionTests(unittest.TestCase):
                 raise AssertionError("Unexpected maintenance probe")
             def identity(self):
                 return {"history": True}
+            def read_session(self):
+                return contextlib.nullcontext()
             def prefetch(self, paths):
                 pass
         with patch.object(engine, "Remote", return_value=Reader()), \

@@ -1,4 +1,5 @@
 """Two-file homing enrollment and printer-side undo, with local fixtures."""
+import contextlib
 import base64
 import copy
 import json
@@ -6,7 +7,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from app import engine, mesh, mod_versions, mods, smoothing
+from app import engine, mesh, mod_comments, mod_versions, mods, smoothing, storage
 from app.remote import Connection
 from tests import test_mesh, test_mod_versions, test_smoothing
 
@@ -49,7 +50,10 @@ class SmoothingVersionTests(unittest.TestCase):
         records = mod_versions.load(prepared[mod_versions.TARGET])
         self.assertEqual(set(records), set(test_mod_versions.SOURCES) | {smoothing.TARGET})
         for path in test_mod_versions.SOURCES:
-            self.assertEqual(prepared[path], engine.file_snapshot(current, path).data)
+            # Enrollment adds only each mod's ownership comment for its recorded revision.
+            self.assertEqual(mod_comments.strip(prepared[path]),
+                             mod_comments.strip(engine.file_snapshot(current, path).data))
+            self.assertEqual(mod_comments.read(prepared[path])[path]["version"], records[path]["version"])
         record = records[smoothing.TARGET]
         self.assertEqual(record["version"], mod_versions.VERSIONS[smoothing.TARGET])
         self.assertEqual(set(record["files"]), set(originals()))
@@ -138,6 +142,7 @@ class SmoothingVersionTests(unittest.TestCase):
             smoothing.ENABLED_LINE.encode(), b"_UNCURSER_HOME_CENTRE X{x_park} Y{y_park}")
         record = engine.capture_homing(originals(), {path: installed[path] for path in originals()})
         record["version"] = "0.1.13"
+        record["firmware"] = "1.1.6.4"
         records = mod_versions.load(installed[mod_versions.TARGET])
         records[smoothing.TARGET] = record
         installed[mod_versions.TARGET] = mod_versions.dump(records)
@@ -145,7 +150,7 @@ class SmoothingVersionTests(unittest.TestCase):
         # Latest templates intentionally reject the malformed old syntax.
         self.assertFalse(smoothing.inspect(current.smoothing.data, current.smoothing.original)["patchable"])
         payloads = {}
-        for module in (mods, mesh, engine.mesh_temperature, smoothing, smoothing.HOMING):
+        for module in (mods, mods.SD, mesh, engine.mesh_temperature, smoothing, smoothing.HOMING):
             value = engine.file_snapshot(current, module.TARGET)
             payloads[module.TARGET] = value.data
             payloads[module.ORIGINAL] = value.original
@@ -164,6 +169,8 @@ class SmoothingVersionTests(unittest.TestCase):
                 return self
             def __exit__(self, *args):
                 pass
+            def read_session(self):
+                return contextlib.nullcontext()
             def prefetch(self, paths):
                 pass
             def identity(self):
@@ -171,12 +178,16 @@ class SmoothingVersionTests(unittest.TestCase):
             def read(self, path):
                 data = payloads.get(path)
                 return {"data": data, "sha256": mods.digest(data)} if data is not None else None
-            def python(self, script, request):
+            def python(self, script, request=None, **_):
+                if script == storage._RECOVERY_COPIES:
+                    return []
                 if script != engine.CONFIG_TREE:
                     raise AssertionError("This fixture permits only reading the config tree.")
                 return tree
 
         with patch.object(engine, "Remote", return_value=ReadOnlyRemote()), \
+                patch.object(engine.stock, "scan", return_value={"available": False, "reason": "fixture"}), \
+                patch.object(engine.network, "fluidd_macros", return_value=None), \
                 patch.object(engine.network, "status", return_value=test_mod_versions.STATUS):
             scanned = engine.scan(Connection("192.0.2.1"), Path("unused"))
         self.assertTrue(engine.mod_snapshot(scanned, smoothing.TARGET).analysis["known"])

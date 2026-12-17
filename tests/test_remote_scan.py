@@ -6,11 +6,15 @@ import json
 import shlex
 from pathlib import Path
 import tempfile
+import types
 import unittest
 from unittest.mock import Mock, patch
 
+from paramiko.file import BufferedFile
+
+from app import remote as transport
 from app.mods import digest
-from app.remote import CONFIG_TREE, Connection, READ, READ_MANY, Remote
+from app.remote import CONFIG_TREE, Connection, READ, READ_MANY, Remote, RemoteOperationInProgress
 
 
 def local_command(program, payload):
@@ -20,9 +24,33 @@ def local_command(program, payload):
     return json.loads(output.getvalue())
 
 
+def fake_fcntl(**options):
+    return types.SimpleNamespace(LOCK_EX=2, LOCK_SH=1, LOCK_NB=4, flock=Mock(**options))
+
+
+class File(BufferedFile):
+    """Paramiko's real reader: readline() returns text unless opened as binary."""
+    def __init__(self, channel, name, mode="r"):
+        super().__init__()
+        self.channel, self.name = channel, name
+        self._set_mode(mode, -1)
+    def _read(self, size):
+        if self.name in self.channel.errors:
+            raise self.channel.errors[self.name]
+        return self.channel.data[self.name].read(size)
+
+
 class Channel:
-    def __init__(self, code=0):
-        self.code, self.closed = code, False
+    def __init__(self, code=0, output=b"", error=b""):
+        self.code, self.closed, self.ready = code, False, True
+        self.data = {"stdout": io.BytesIO(output), "stderr": io.BytesIO(error)}
+        self.errors = {}
+    def makefile(self, mode="r"):
+        return File(self, "stdout", mode)
+    def makefile_stderr(self, mode="r"):
+        return File(self, "stderr", mode)
+    def exit_status_ready(self):
+        return self.ready
     def shutdown_write(self):
         pass
     def recv_exit_status(self):
@@ -33,12 +61,10 @@ class Channel:
 
 class Client:
     def __init__(self, output, error=b"", code=0):
-        self.channel = Channel(code)
+        self.channel = Channel(code, output, error)
         self.input = io.StringIO()
-        self.output = io.BytesIO(output)
-        self.error = io.BytesIO(error)
-        for stream in (self.input, self.output, self.error):
-            stream.channel = self.channel
+        self.input.channel = self.channel
+        self.output, self.error = self.channel.makefile(), self.channel.makefile_stderr()
         self.calls = []
     def exec_command(self, command, timeout):
         self.calls.append((command, timeout))
@@ -166,15 +192,18 @@ class RemoteScanTests(unittest.TestCase):
         self.assertEqual(remote_with(client).python(program, payload), payload)
         command = shlex.split(client.calls[0][0])
         self.assertEqual(command[:3], ['python3', '-B', '-c'])
-        self.assertEqual(len(command), 4)
-        self.assertLess(len(client.calls[0][0]), 512)
+        self.assertEqual(command[4:], ['read'])
+        self.assertLess(len(client.calls[0][0]), 1536)
         envelope = client.input.getvalue()
         source, data = envelope.split('\n', 1)
         self.assertEqual(json.loads(source), program)
         self.assertEqual(json.loads(data), payload)
         output = io.StringIO()
         before = set(self.root.iterdir())
+        fcntl = fake_fcntl()
         with patch('sys.stdin', io.StringIO(envelope)), contextlib.redirect_stdout(output), \
+                patch.dict('sys.modules', fcntl=fcntl), patch('sys.argv', ['-c', 'read']), \
+                patch('os.open', return_value=99), patch('os.close'), \
                 patch('builtins.open', side_effect=AssertionError('transport created a file')):
             exec(compile(command[3], '<transport-bootstrap-check>', 'exec'), {})
         self.assertEqual(json.loads(output.getvalue()), payload)
@@ -192,11 +221,13 @@ class RemoteScanTests(unittest.TestCase):
             self.assertEqual(json.loads(source), program)
             self.assertEqual(json.loads(data), {})
         self.assertEqual(commands[0], commands[1])
-        self.assertLess(len(commands[0]), 512)
+        self.assertLess(len(commands[0]), 1536)
 
     def test_textless_ssh_timeouts_and_eof_report_the_operation_and_preserve_cleanup(self):
         for error_type in (TimeoutError, EOFError):
             for operation in ("connect", "session", "upload", "stdout", "stderr", "exit status"):
+                if error_type is EOFError and operation in ("stdout", "stderr"):
+                    continue  # Paramiko reports a closed stream as empty output.
                 with self.subTest(error=error_type.__name__, operation=operation):
                     error = error_type()
                     client = Client(b'{}')
@@ -215,10 +246,10 @@ class RemoteScanTests(unittest.TestCase):
                             client.input.write = Mock(side_effect=error)
                             expected = "sending command data"
                         else:
-                            target, method = ((client.output, "read") if operation == "stdout" else
-                                              (client.error, "read") if operation == "stderr" else
-                                              (client.channel, "recv_exit_status"))
-                            setattr(target, method, Mock(side_effect=error))
+                            if operation == "exit status":
+                                client.channel.recv_exit_status = Mock(side_effect=error)
+                            else:
+                                client.channel.errors[operation] = error
                             expected = "reading the command response"
                     with self.assertRaisesRegex(RuntimeError, expected) as raised:
                         call()
@@ -232,6 +263,8 @@ class RemoteScanTests(unittest.TestCase):
     def test_meaningful_transport_errors_are_preserved(self):
         for error_type in (TimeoutError, EOFError):
             for operation in ("connect", "read"):
+                if error_type is EOFError and operation == "read":
+                    continue  # Paramiko reports a closed stream as empty output.
                 with self.subTest(error=error_type.__name__, operation=operation):
                     error = error_type("Specific printer error")
                     client = Client(b'{}')
@@ -241,12 +274,96 @@ class RemoteScanTests(unittest.TestCase):
                         client.close = Mock()
                         call = remote.__enter__
                     else:
-                        client.output.read = Mock(side_effect=error)
+                        client.channel.errors["stdout"] = error
                         call = lambda: remote.python("unused")
                     with self.assertRaises(error_type) as raised:
                         call()
                     self.assertIs(raised.exception, error)
                     self.assertEqual(str(raised.exception), "Specific printer error")
+
+    def test_write_heartbeats_report_progress_and_are_not_part_of_the_result(self):
+        client, seen = Client(b'__UNCURSER_APPLY_HEARTBEAT__\n' * 2 + b'{"saved": []}\n'), []
+        self.assertEqual(remote_with(client).python("unused", heartbeat=seen.append, write_operation=True), {"saved": []})
+        self.assertEqual(len(seen), 2)
+
+    def bootstrap(self, mode, program, *, fcntl=None, extra=()):
+        """Run the real bootstrap locally and record when it locks, reads and writes."""
+        events, fcntl = [], fcntl or fake_fcntl()
+        fcntl.flock.side_effect = fcntl.flock.side_effect or (lambda *args: events.append("lock"))
+        class Input(io.StringIO):
+            def read(self, *args):
+                events.append("request")
+                return super().read(*args)
+        class Output(io.StringIO):
+            def write(self, text):
+                if text:
+                    events.append("output")
+                return super().write(text)
+        output, code = Output(), 0
+        with contextlib.ExitStack() as stack:
+            for item in (patch("sys.stdin", Input(json.dumps(program) + "\n" + json.dumps({"value": 1}))),
+                         contextlib.redirect_stdout(output), patch.dict("sys.modules", fcntl=fcntl),
+                         patch("sys.argv", ["-c", mode]), patch("os.open", return_value=99),
+                         patch("os.close", side_effect=lambda fd: events.append("unlock")), *extra):
+                stack.enter_context(item)
+            try:
+                exec(compile(transport.PYTHON_BOOTSTRAP, "<bootstrap>", "exec"), {})
+            except SystemExit as error:
+                code = error.code
+        return events, output.getvalue(), code
+
+    def test_commands_never_hold_the_printer_lock_while_waiting_for_ssh(self):
+        program = "import json,sys\nprint(json.dumps(json.load(sys.stdin)))"
+        events, output, _ = self.bootstrap("read", program)
+        self.assertEqual(json.loads(output), {"value": 1})
+        self.assertEqual(events[:3], ["request", "lock", "unlock"])
+        self.assertEqual(set(events[3:]), {"output"})
+        events, output, _ = self.bootstrap("write", program)
+        self.assertEqual(json.loads(output), {"value": 1})
+        self.assertEqual(events[:2], ["request", "lock"])
+        _, output, code = self.bootstrap("write", program, fcntl=fake_fcntl(side_effect=BlockingIOError))
+        self.assertEqual((output.strip().encode(), code), (transport.PRINTER_OPERATION_IN_PROGRESS, 75))
+
+    def test_read_session_unlocks_when_keepalives_stop(self):
+        ready, silent = ([0], [], []), ([], [], [])
+        for waits, reads, expected in (([ready, ready], [b"\n", b""], 0), ([ready, silent], [b"\n"], 74)):
+            with self.subTest(code=expected):
+                events, output, code = self.bootstrap("session", transport.READ_SESSION, extra=(
+                    patch("select.select", side_effect=waits), patch("os.read", side_effect=reads)))
+                self.assertEqual(code, expected)
+                self.assertEqual(output.strip().encode(), transport.READ_SESSION_LOCKED)
+                self.assertEqual(events[-1], "unlock")
+
+    def test_read_session_recognizes_its_lock_and_a_busy_printer(self):
+        client = Client(transport.READ_SESSION_LOCKED + b"\n")
+        with remote_with(client).read_session():
+            self.assertFalse(client.channel.closed)
+        self.assertTrue(client.channel.closed)
+        client = Client(transport.PRINTER_OPERATION_IN_PROGRESS + b"\n", code=75)
+        with self.assertRaises(RemoteOperationInProgress):
+            remote_with(client).read_session().__enter__()
+        self.assertTrue(client.channel.closed)
+
+    def test_read_session_exit_never_waits_forever_or_hides_the_scan_error(self):
+        def session():
+            client = Client(transport.READ_SESSION_LOCKED + b"\n")
+            client.channel.ready = False
+            client.channel.recv_exit_status = Mock(side_effect=AssertionError("waited without a limit"))
+            return client, remote_with(client).read_session()
+        with patch.object(transport, "SESSION_EXIT_WAIT", 0.05):
+            client, stalled = session()
+            with stalled:
+                pass
+            self.assertTrue(client.channel.closed)
+            client, failed = session()
+            with self.assertRaisesRegex(ValueError, "scan failed"):
+                with failed:
+                    raise ValueError("scan failed")
+            self.assertTrue(client.channel.closed)
+        client = Client(transport.READ_SESSION_LOCKED + b"\n", code=-1)
+        with self.assertRaisesRegex(RuntimeError, "ended unexpectedly"):
+            with remote_with(client).read_session():
+                pass
 
     def test_cached_records_are_cleared_on_reentry_and_exit(self):
         client = Mock()

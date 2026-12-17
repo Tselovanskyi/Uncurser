@@ -2,15 +2,14 @@
 import base64
 import unittest
 
-from app import engine, mesh, mod_versions, mods, storage
+from app import engine, mesh, mesh_temperature, mod_versions, mods, storage
 from tests import test_mod_versions, test_stock_apply, test_storage_batch
 
 
 def snapshot(records=None):
     current = test_stock_apply.snapshot()
     if records is None:
-        records = {mods.TARGET: mod_versions.capture(mods.TARGET,
-            test_mod_versions.SOURCES[mods.TARGET], current.data)}
+        records = {mods.TARGET: test_mod_versions.capture_record(current, mods.TARGET)}
     data = mod_versions.dump(records)
     current.versions = engine.MeshSnapshot(data, mods.digest(data), {"known": False, "enabled": True},
         backup_error="The version records have no original absence proof.",
@@ -130,8 +129,8 @@ class EmptyRecordBatchTests(unittest.TestCase):
     def update_request(self):
         records = {path: mod_versions.capture(path, test_mod_versions.SOURCES[path],
                    mod_versions.enabled(path, test_mod_versions.SOURCES[path]), firmware="1.1.7.0")
-                   for path in (mods.TARGET, mesh.TARGET)}
-        request = self.request({mods.TARGET: records[mods.TARGET]})
+                   for path in (mesh_temperature.TARGET, mesh.TARGET)}
+        request = self.request({mesh_temperature.TARGET: records[mesh_temperature.TARGET]})
         after = mod_versions.dump(records)
         request["files"][0].update(data=base64.b64encode(after).decode(), new_hash=mods.digest(after),
                                   record_targets=[mesh.TARGET])
@@ -147,7 +146,7 @@ class EmptyRecordBatchTests(unittest.TestCase):
 
     def test_update_rejects_changes_to_unselected_records(self):
         request, records = self.update_request()
-        records[mods.TARGET]["version"] = "0.1.0"
+        records[mesh_temperature.TARGET]["version"] = "0.1.0"
         after = mod_versions.dump(records)
         request["files"][0].update(data=base64.b64encode(after).decode(), new_hash=mods.digest(after))
         with self.assertRaisesRegex(ValueError, "unrelated mod"):

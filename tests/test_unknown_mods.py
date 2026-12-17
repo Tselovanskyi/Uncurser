@@ -76,6 +76,8 @@ def ignored_backup_snapshot():
     current.data = current.original + b"other_value = 2\n"
     current.sha256 = mods.digest(current.data)
     current.analysis = mods.inspect(current.data)
+    sd = current.heating_sd  # The heating record is gone, so drop its stamp from the second file too.
+    sd.data, sd.sha256 = sd.original, sd.original_hash
     current.original_identity = ("F008", "1.1.6.3")
     stamp(current, records)
     current.unknown_files, current.ignored_mods = {}, (UNKNOWN,)
@@ -98,11 +100,13 @@ def ignored_backup_snapshot():
 class UnknownModTests(unittest.TestCase):
     def startup_reinstall(self):
         self.enterContext(patch.object(mods, "REFERENCE_HASH", mods.digest(test_mod_versions.SOURCES[mods.TARGET])))
+        self.enterContext(patch.object(type(mods.SD), "REFERENCE_HASHES", frozenset((mods.SD.fingerprint(test_mod_versions.SD_SOURCE),))))
         current = startup_snapshot()
         records = engine.installed_records(current)
         records[mods.TARGET]["firmware"] = "1.1.6.4"
         stamp(current, records)
-        current.stock = test_stock_recovery.stock({CONFIG: None, mods.TARGET: current.original})
+        current.stock = test_stock_recovery.stock({CONFIG: None, mods.TARGET: current.original,
+                                                   mods.SD_TARGET: current.heating_sd.original})
         current.stock["proof"] = {"verified": True}
         def advance(before, pending):
             after = copy.deepcopy(before)
@@ -236,7 +240,7 @@ class UnknownModTests(unittest.TestCase):
         record = copy.deepcopy(engine.installed_records(current)[UNKNOWN])
         self.assertNotIn(UNKNOWN, engine.firmware_issues(current))
         result, request, scans = self.apply_request(current, desired=False)
-        self.assertEqual({item["path"] for item in request["files"]}, {mods.TARGET, mod_versions.TARGET})
+        self.assertEqual({item["path"] for item in request["files"]}, {*mods.FILES, mod_versions.TARGET})
         self.assertEqual(engine.installed_records(result["snapshot"])[UNKNOWN], record)
         self.assertEqual(result["snapshot"].unknown_files[UNKNOWN].data, INSTALLED)
         self.assertTrue(all(call.kwargs["ignored_mods"] == (UNKNOWN,) for call in scans))
@@ -353,7 +357,7 @@ class UnknownModTests(unittest.TestCase):
                 patch.object(engine, "apply", wraps=engine.apply) as apply, \
                 patch.object(engine, "Remote") as remote:
             command = remote.return_value.__enter__.return_value.python
-            command.side_effect = lambda program, request=None: (
+            command.side_effect = lambda program, request=None, **_: (
                 {"saved": [item["path"] for item in request["files"]]} if program == APPLY_BATCH else True)
             result = engine.fix_issues(Connection("192.0.2.1"), Path("unused"), current,
                                        reinstall_targets=(mods.TARGET,), unknown_removals=(MULTI,))

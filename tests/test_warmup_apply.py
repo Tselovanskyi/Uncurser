@@ -41,7 +41,7 @@ def apply_locally(scanned, pending, *, restore=False, **choices):
             patch.object(engine.network, "status", return_value=scanned.status), \
             patch.object(engine, "Remote") as remote:
         command = remote.return_value.__enter__.return_value.python
-        command.side_effect = lambda _script, request: {"cleared": list(request["python_caches"])}
+        command.side_effect = lambda _script, request, **_: {"cleared": list(request["python_caches"])}
         result = engine.apply_many(Connection("192.0.2.1"), Path("unused"), scanned,
                                   None, None, restore, False, lambda _: None, **choices)
     command.assert_called_once()

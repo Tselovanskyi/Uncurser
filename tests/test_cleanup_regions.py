@@ -53,6 +53,17 @@ class CleanupRegionTests(unittest.TestCase):
             with self.subTest(path=kind):
                 self.assertEqual(cleanup(kind, reference + EXTRA, reference), (reference + EXTRA).encode())
 
+    def test_lines_shared_with_another_installed_region_do_not_block_cleanup(self):
+        other_before, other_after = "    second()\n", "    if mod_guard:\n        other()\n    second()\n"
+        reference = NATIVE + other_before
+        entry = {"undo": [{"before": other_before, "after": other_after}, *ENTRY["undo"]]}
+        installed = reference.replace(other_before, other_after) + EXTRA
+        for kind in ("original", "firmware"):
+            with self.subTest(path=kind):
+                self.assertEqual(cleanup(kind, installed, reference, entry), (reference + EXTRA).encode())
+                with self.assertRaises(ValueError):
+                    cleanup(kind, installed + "    if mod_guard:\n", reference, entry)
+
     def test_missing_supplementary_comment_does_not_block_cleanup(self):
         stamped = mod_comments.put(NATIVE.encode(), OWNER, "0.1.19", "1.1.7.0", OWNER)
         header = mod_comments.lines(stamped)[OWNER].decode()

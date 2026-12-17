@@ -8,7 +8,7 @@ from app import fluidd_screws, mesh, mod_versions, mods, screws, smoothing
 
 class FirmwareRecordTests(unittest.TestCase):
     def single(self, **options):
-        return mod_versions.capture(mods.TARGET, b"value = 1\n", b"value = 2\n", **options)
+        return mod_versions.capture(mesh.TARGET, b"value = 1\n", b"value = 2\n", **options)
 
     def multiple(self, **options):
         baseline = {smoothing.TARGET: b"[gcode_macro HOME]\ngcode: STOCK\n", smoothing.HOMING.TARGET: b"value = 1\n"}
@@ -20,7 +20,7 @@ class FirmwareRecordTests(unittest.TestCase):
         versions = dict(mod_versions.VERSIONS)
         single = self.single(firmware="1.1.7.0")
         multiple, baseline, enabled = self.multiple(firmware="1.1.7.0")
-        records = {mods.TARGET: single, smoothing.TARGET: multiple}
+        records = {mesh.TARGET: single, smoothing.TARGET: multiple}
         encoded = mod_versions.dump(records)
         self.assertEqual(json.loads(encoded)["schema"], 1)
         self.assertEqual(mod_versions.load(encoded), records)
@@ -33,7 +33,7 @@ class FirmwareRecordTests(unittest.TestCase):
     def test_old_records_remain_valid_unknown_and_are_not_retroactively_stamped(self):
         single = self.single()
         multiple, _, _ = self.multiple()
-        records = {mods.TARGET: single, smoothing.TARGET: multiple}
+        records = {mesh.TARGET: single, smoothing.TARGET: multiple}
         before = copy.deepcopy(records)
         migrated = mod_versions.load(mod_versions.dump(records))
         self.assertEqual(migrated, before)
@@ -47,11 +47,11 @@ class FirmwareRecordTests(unittest.TestCase):
         for value in invalid:
             record = {**self.single(), "firmware": value}
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "firmware"):
-                mod_versions.dump({mods.TARGET: record})
+                mod_versions.dump({mesh.TARGET: record})
             if value is not None:
                 with self.assertRaisesRegex(ValueError, "firmware"):
                     self.single(firmware=value)
-        for record, path in ((self.single(firmware="1.1.7.0"), mods.TARGET),
+        for record, path in ((self.single(firmware="1.1.7.0"), mesh.TARGET),
                              (self.multiple(firmware="1.1.7.0")[0], smoothing.TARGET)):
             record["extra"] = "still invalid"
             with self.assertRaises(ValueError):

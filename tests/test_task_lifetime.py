@@ -81,6 +81,20 @@ class TaskLifetimeTests(unittest.TestCase):
             jobs.pop(0)()
             window.active_task = None
 
+    def test_automatic_rescan_after_uncertain_write_keeps_ignored_mods(self):
+        window = self.operation_window()
+        connection = SimpleNamespace(host="192.0.2.1", username="root")
+        window.__dict__.update(apply_button=Mock(), operation_progress=Mock(), known_hosts="unused",
+            snapshot_connection=("192.0.2.1", "root"), connection=lambda: connection, run_task=Mock(),
+            ignored_mods={"/unknown.py"}, pool=SimpleNamespace(start=lambda task: task.run()))
+        def fail(progress):
+            raise ui.RemoteWriteOutcomeUnknown("uncertain")
+        with patch.object(ui, "QMessageBox"), patch.object(ui.logging, "exception"), \
+                patch.object(ui.engine, "scan") as scan:
+            ui.Window.run_task(window, fail, Mock())
+            window.run_task.call_args.args[0](Mock())
+        self.assertEqual(scan.call_args.kwargs["ignored_mods"], ("/unknown.py",))
+
 
 if __name__ == "__main__":
     unittest.main()

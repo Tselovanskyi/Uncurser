@@ -4,7 +4,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from app import engine, fluidd_screws, mesh, mesh_temperature, mod_versions, mods, screws, smoothing
+from app import engine, fluidd_screws, mesh, mesh_temperature, mod_comments, mod_versions, mods, screws, smoothing
 from app.remote import APPLY_BATCH, Connection
 from tests import test_helper_versions, test_mod_versions, test_smoothing_versions, test_storage_apply
 
@@ -17,7 +17,7 @@ def untested(current):
 
 def stamped():
     current = test_mod_versions.installed_snapshot()
-    records = {path: mod_versions.capture(path, original, engine.file_snapshot(current, path).data)
+    records = {path: test_mod_versions.capture_record(current, path, original)
                for path, original in test_mod_versions.SOURCES.items()}
     return untested(test_helper_versions.stamp(current, records))
 
@@ -89,7 +89,8 @@ class UntestedRemovalTests(unittest.TestCase):
     def test_changed_owned_code_blocks_removal_and_keeps_records(self):
         current = stamped()
         record = mod_versions.load(current.versions.data)[mods.TARGET]
-        after = record["undo"][0]["after"].encode()
+        after = next(change["after"] for change in record["files"][mods.TARGET]["undo"]
+                     if change["after"] and not mod_comments.read(change["after"].encode())).encode()
         set_data(current, mods.TARGET, current.data.replace(after, b"# user changed owned code\n", 1))
         records = current.versions.data
         self.assertFalse(engine.removal_statuses(current)[mods.TARGET]["available"])
@@ -107,12 +108,12 @@ class UntestedRemovalTests(unittest.TestCase):
                 patch.object(engine.network, "status", return_value=current.status), \
                 patch.object(engine, "Remote") as remote:
             command = remote.return_value.__enter__.return_value.python
-            command.return_value = {"saved": [mods.TARGET]}
+            command.return_value = {"saved": list(mods.FILES)}
             result = engine.apply(Connection("192.0.2.1"), Path("unused"), current, False)
         self.assertEqual(command.call_count, 1)
         script, request = command.call_args.args
         self.assertEqual(script, APPLY_BATCH)
-        self.assertEqual([item["path"] for item in request["files"]], [mods.TARGET, mod_versions.TARGET])
+        self.assertEqual([item["path"] for item in request["files"]], [*mods.FILES, mod_versions.TARGET])
         self.assertTrue(result["power_cycle"])
 
     def test_newer_firmware_storage_only_apply_remains_available(self):
@@ -140,6 +141,7 @@ class UntestedRemovalTests(unittest.TestCase):
     def test_already_reverted_python_still_clears_its_stale_compiled_cache(self):
         current = stamped()
         set_data(current, mods.TARGET, current.original)
+        set_data(current, mods.SD_TARGET, current.heating_sd.original)
         after = copy.deepcopy(current)
         for path, data in engine.prepare_all(current, False).items():
             set_data(after, path, data)
@@ -150,8 +152,8 @@ class UntestedRemovalTests(unittest.TestCase):
             command.return_value = {"cleared": [mods.TARGET + "c"]}
             engine.apply(Connection("192.0.2.1"), Path("unused"), current, False)
         request = command.call_args.args[1]
-        self.assertEqual(request["python_caches"], {mods.TARGET: current.sha256})
-        self.assertNotIn(mods.TARGET, [item["path"] for item in request["files"]])
+        self.assertEqual(request["python_caches"], {mods.TARGET: current.sha256, mods.SD_TARGET: current.heating_sd.sha256})
+        self.assertFalse(set(mods.FILES) & {item["path"] for item in request["files"]})
 
     def test_full_restore_rejects_unknown_or_other_firmware_backup_identity(self):
         for identity in (None, ("F008", "1.1.6.3"), ("F009", "1.1.6.4")):

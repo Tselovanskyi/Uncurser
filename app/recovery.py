@@ -4,7 +4,9 @@ import posixpath
 import re
 
 from . import config_blocks, mesh, mod_comments, mods, network, screws, storage
-from .remote import APPLY_BATCH, Remote
+from .remote import (APPLY_BATCH, WRITE_HARD_TIMEOUT, WRITE_IDLE_TIMEOUT,
+                     WRITE_VERIFY_WAIT, Remote, RemoteOperationInProgress,
+                     RemoteWriteOutcomeUnknown)
 
 
 def supports_startup_repair(status):
@@ -84,15 +86,60 @@ def repair(connection, known_hosts, scanned_recovery, progress=lambda message: N
             raise ValueError("Printer files changed after the last scan. Scan again before repairing startup.")
         progress("Saving a recovery copy and removing the missing helper include…")
         prefix = fresh["removed_prefix"]
-        remote.python(APPLY_BATCH, {"files": [{"path": mesh.TARGET, "kind": "config", "recovery": True,
-            "backup": storage.ROOT + "/recovery/printer." + fresh["sha256"] + ".txt",
-            "expected": fresh["sha256"], "expected_attrs": fresh["attrs"],
-            "data": base64.b64encode(fresh["after"]).decode(), "new_hash": mods.digest(fresh["after"]),
-            "removed_prefix": base64.b64encode(prefix).decode(),
-            "leading_comments": base64.b64encode(fresh["leading_comments"]).decode()}],
-            "guards": {fresh["missingpath"]: None}})
-        saved = remote.read(mesh.TARGET)
+        response_unknown = False
+        try:
+            remote.python(APPLY_BATCH, {"files": [{"path": mesh.TARGET, "kind": "config", "recovery": True,
+                "backup": storage.ROOT + "/recovery/printer." + fresh["sha256"] + ".txt",
+                "expected": fresh["sha256"], "expected_attrs": fresh["attrs"],
+                "data": base64.b64encode(fresh["after"]).decode(), "new_hash": mods.digest(fresh["after"]),
+                "removed_prefix": base64.b64encode(prefix).decode(),
+                "leading_comments": base64.b64encode(fresh["leading_comments"]).decode()}],
+                "guards": {fresh["missingpath"]: None}}, timeout=WRITE_IDLE_TIMEOUT,
+                hard_timeout=WRITE_HARD_TIMEOUT,
+                heartbeat=lambda seconds: progress(f"Writing printer files… ({seconds}s)"),
+                write_operation=True)
+        except RemoteWriteOutcomeUnknown as error:
+            if not error.resume_if_verified:
+                raise
+            response_unknown = True
+            progress("SSH response lost; verifying the startup repair…")
+        if response_unknown:
+            try:
+                remote.wait_for_write_completion(
+                    WRITE_VERIFY_WAIT,
+                    progress=lambda: progress("Printer-side repair is still running; waiting before verification…"))
+            except RemoteOperationInProgress as error:
+                raise RemoteWriteOutcomeUnknown(
+                    "The printer-side startup repair is still running. Uncurser did not inspect an "
+                    "intermediate configuration; wait for it to finish, then scan before restarting.",
+                    scan_when_idle=False) from error
+            except Exception as error:
+                raise RemoteWriteOutcomeUnknown(
+                    "The startup repair may have been saved, but the printer could not be checked. "
+                    "Scan before restarting or applying another change.") from error
+        try:
+            saved = remote.read(mesh.TARGET)
+        except RemoteOperationInProgress as error:
+            if response_unknown:
+                raise RemoteWriteOutcomeUnknown(
+                    "The printer-side startup repair is still running. Uncurser did not inspect an "
+                    "intermediate configuration; wait for it to finish, then scan before restarting.",
+                    scan_when_idle=False) from error
+            raise
+        except Exception as error:
+            if isinstance(error, RemoteWriteOutcomeUnknown):
+                raise
+            if response_unknown:
+                raise RemoteWriteOutcomeUnknown(
+                    "The startup repair may have been saved, but its result could not be verified. "
+                    "Rescan before restarting or applying another change.") from error
+            raise
         if not saved or saved["data"] != fresh["after"] or any(saved[key] != fresh["attrs"][key] for key in fresh["attrs"]):
+            if response_unknown:
+                raise RemoteWriteOutcomeUnknown(
+                    "The startup repair response was lost and the saved configuration does not match. "
+                    "Rescan before restarting or applying another change.")
             raise RuntimeError("Could not verify startup repair. Scan the printer before restarting it.")
-    return {"message": "Startup repair saved. Physically power cycle the printer. The bed screw helper is disabled; other mods have not been changed.",
+    return {"message": ("Startup repair saved and verified after an SSH response timeout. " if response_unknown else "Startup repair saved. ") +
+            "Physically power cycle the printer. The bed screw helper is disabled; other mods have not been changed.",
             "written": True, "power_cycle": True}

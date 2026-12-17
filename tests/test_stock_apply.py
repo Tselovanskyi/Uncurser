@@ -18,13 +18,16 @@ def snapshot():
     current.original = current.original_hash = None
     current.backup_guards = {mods.ORIGINAL: None, mods.MANIFEST: None}
     current.mesh.original = current.mesh.original_hash = None
-    sources = {path: "/rom" + path for path in test_mod_versions.SOURCES}
+    current.heating_sd.original = current.heating_sd.original_hash = None
+    current.heating_sd.backup_guards = {mods.SD.ORIGINAL: None, mods.SD.MANIFEST: None}
+    defaults = {**test_mod_versions.SOURCES, mods.SD_TARGET: test_mod_versions.SD_SOURCE}
+    sources = {path: "/rom" + path for path in defaults}
     current.stock = {"available": True, "identity": {"model": "F008", "firmware": "1.1.7.0",
                      "board": "CR0CN240319C13", "structure_version": "0", "variant": "F008_CR0CN240319C13"},
                      "proof": {"verified": True},
                      "files": {path: {"data": data, "sha256": mods.digest(data), "source": sources[path]}
-                               for path, data in test_mod_versions.SOURCES.items()},
-                     "guards": {sources[path]: mods.digest(data) for path, data in test_mod_versions.SOURCES.items()}}
+                               for path, data in defaults.items()},
+                     "guards": {sources[path]: mods.digest(data) for path, data in defaults.items()}}
     return current
 
 
@@ -65,7 +68,7 @@ class StockApplyTests(unittest.TestCase):
 
     def test_intact_ledger_with_both_proofs_missing_remains_readable_but_partial_proofs_block(self):
         current = snapshot()
-        records = {mods.TARGET: mod_versions.capture(mods.TARGET, test_mod_versions.SOURCES[mods.TARGET], current.data)}
+        records = {mods.TARGET: test_mod_versions.capture_record(current, mods.TARGET)}
         ledger = mod_versions.dump(records)
         current.versions = engine.MeshSnapshot(ledger, mods.digest(ledger), {"known": False, "enabled": True},
             backup_error="The version records have no original absence proof.",

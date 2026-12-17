@@ -116,7 +116,7 @@ def _undo(path, value, entry, owner):
         elif (matches == 0 and mod_versions.optional_metadata_change(change, owner)
               and owner not in mod_comments.read(regular.encode("utf-8"))):
             continue  # Supplemental metadata may be missing; owned code may not.
-        elif mod_versions.restored_region(regular, before, after, original):
+        elif mod_versions.restored_region(regular, before, after, original, entry["undo"]):
             continue  # Firmware already restored this exact owned region.
         else:
             raise ValueError("The owned code was edited, duplicated, or is ambiguously absent: " + path)

@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (QAbstractButton, QApplication, QDialog, QDialogBu
 
 from . import __version__, engine, kamp, mesh, mesh_temperature, mods, network, pa, recovery, screws, settings, smoothing, storage, ui_checks, warmup
 from .orca_dialog import OrcaGcodeDialog
-from .remote import Connection, NewHostKey, trust_key
+from .remote import Connection, NewHostKey, RemoteOperationInProgress, RemoteWriteOutcomeUnknown, trust_key
 
 
 STYLE = """
@@ -463,11 +463,12 @@ class ModFilesButton(QPushButton):
 
 
 class ModItem(QWidget):
-    def __init__(self, name, pending, toggle, files, disclosure):
+    def __init__(self, name, pending, toggle, files, disclosure, suboption=None, connector=None):
         super().__init__()
         self.setObjectName("modItem")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.disclosure = disclosure
+        self.connector = connector
         disclosure.installEventFilter(self)
         self._press = None
         layout = QVBoxLayout(self)
@@ -484,12 +485,34 @@ class ModItem(QWidget):
         column.addWidget(toggle, alignment=Qt.AlignmentFlag.AlignHCenter)
         heading.addWidget(controls, alignment=Qt.AlignmentFlag.AlignBottom)
         layout.addLayout(heading)
+        if suboption is not None:
+            layout.addWidget(suboption)
         layout.addWidget(files, alignment=Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(disclosure.reveal)
         layout.addWidget(disclosure, alignment=Qt.AlignmentFlag.AlignLeft)
         for widget in [self, *self.findChildren(QWidget)]:
             if not isinstance(widget, QAbstractButton):
                 widget.installEventFilter(self)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if not self.connector or not self.connector[1].isVisible():
+            return
+        parent_label, child_label = self.connector
+        parent_origin = parent_label.mapTo(self, parent_label.rect().topLeft())
+        child_origin = child_label.mapTo(self, child_label.rect().topLeft())
+        parent_rect = QRectF(parent_origin.x(), parent_origin.y(), parent_label.width(), parent_label.height())
+        child_rect = QRectF(child_origin.x(), child_origin.y(), child_label.width(), child_label.height())
+        trunk_x = parent_rect.left() + 8
+        branch_y = child_rect.center().y()
+        branch_end = child_rect.left() - 4
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        color = "#555555" if child_label.isEnabled() else "#3b3b3b"
+        painter.setPen(QPen(QColor(color), 1.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawLine(QPointF(trunk_x, parent_rect.bottom()), QPointF(trunk_x, branch_y))
+        painter.drawLine(QPointF(trunk_x, branch_y), QPointF(branch_end, branch_y))
+        painter.end()
 
     def eventFilter(self, widget, event):
         if widget is self.disclosure and event.type() == QEvent.Type.EnabledChange:
@@ -1132,6 +1155,9 @@ class Window(QMainWindow):
         self.files_errors = label("", "muted", True)
         self.files_errors.hide()
         layout.addWidget(self.files_errors)
+        self.operation_progress = label("", "muted", True)
+        self.operation_progress.hide()
+        layout.addWidget(self.operation_progress)
         actions = QHBoxLayout()
         self.review_button = button("Review compatibility", self.review_compatibility)
         self.review_button.hide()
@@ -1152,7 +1178,8 @@ class Window(QMainWindow):
         self.mod_card.setObjectName("modContent")
         layout = QHBoxLayout(self.mod_card)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(label("Heat before homing & calibration", "section"))
+        self.heat_title = label("Heat before homing & calibration", "section")
+        layout.addWidget(self.heat_title)
         self.mod_opacity = QGraphicsOpacityEffect(self.mod_card)
         self.mod_card.setGraphicsEffect(self.mod_opacity)
         self.heat_body = QWidget()
@@ -1170,10 +1197,18 @@ class Window(QMainWindow):
         self.pending_label.setSizePolicy(pending_size)
         heat_layout.addWidget(label("<ul><li>Start bed and chamber heating (if used) before homing or pre-print calibration for every print."
                                "<br>This will heat everything up even before the initial homing begins.</li>"
-                               "<li>Doesn't affect manually triggered homing.</li></ul>", wrap=True))
-        minimum_row = QHBoxLayout()
-        self.minimum_label = label("Use minimum chamber temperature")
-        minimum_row.addWidget(self.minimum_label, 1)
+                               "<li>Doesn't affect manually triggered homing.</li>"
+                               "<li>With <b>Use minimum chamber temperature</b> enabled, the slicer's <b>Target</b> chamber temperature does not block printing; "
+                               "the printer waits only for the <b>Minimal</b> temperature value.</li></ul>", wrap=True))
+        self.minimum_option = QWidget()
+        self.minimum_option.setObjectName("modContent")
+        self.minimum_option.hide()
+        minimum_row = QHBoxLayout(self.minimum_option)
+        minimum_row.setContentsMargins(0, 4, 0, 0)
+        minimum_row.setSpacing(8)
+        self.minimum_label = label("Use minimum chamber temperature", "section")
+        minimum_row.addSpacing(20)
+        minimum_row.addWidget(self.minimum_label, 1, Qt.AlignmentFlag.AlignBottom)
         minimum_control = QVBoxLayout()
         minimum_control.setSpacing(2)
         self.minimum_pending = label("Pending", "muted")
@@ -1187,17 +1222,14 @@ class Window(QMainWindow):
         self.minimum_toggle.toggled.connect(self.stage_minimum_toggle)
         minimum_control.addWidget(self.minimum_toggle, alignment=Qt.AlignmentFlag.AlignHCenter)
         minimum_row.addLayout(minimum_control)
-        heat_layout.addLayout(minimum_row)
-        self.minimum_description = label("Wait for the minimum chamber temperature before homing and calibration; "
-                                         "keep heating toward the target during printing.", wrap=True)
-        heat_layout.addWidget(self.minimum_description)
         self.heat_details = ModFilesButton(file_summary(modified=2),
                                    lambda: self.show_mod_code(mods.TARGET))
         self.heat_details.setObjectName("modDetails")
         self.heat_details.setCursor(Qt.CursorShape.PointingHandCursor)
         self.heat_details.setToolTip("View the code for the initial application of this mod")
         self.heat_item = ModItem(self.mod_card, self.pending_label, self.toggle,
-                                 self.heat_details, self.heat_expand)
+                                 self.heat_details, self.heat_expand, self.minimum_option,
+                                 connector=(self.heat_title, self.minimum_label))
         self.mesh_card = QWidget()
         self.mesh_card.setObjectName("modContent")
         layout = QHBoxLayout(self.mesh_card)
@@ -1761,6 +1793,8 @@ class Window(QMainWindow):
             self.scan_progress("Reading printer files…")
         else:
             self.apply_button.set_running(True)
+            self.operation_progress.clear()
+            self.operation_progress.hide()
         self.refresh()
         task = Task(function)
         self.active_task = task
@@ -1771,7 +1805,12 @@ class Window(QMainWindow):
                     and not active.cancelled.is_set())
         def progress(message):
             if current_task():
-                (self.scan_progress if scan else self.apply_button.setToolTip)(message)
+                if scan:
+                    self.scan_progress(message)
+                else:
+                    self.apply_button.setToolTip(message)
+                    self.operation_progress.setText(message)
+                    self.operation_progress.show()
         task.signals.progress.connect(progress)
         def stop_progress():
             self.active_task = None
@@ -1783,6 +1822,7 @@ class Window(QMainWindow):
                 self.scan_button.set_running(False)
             else:
                 self.apply_button.set_running(False)
+                self.operation_progress.hide()
         def finish(value):
             if not current_task():
                 return
@@ -1803,6 +1843,17 @@ class Window(QMainWindow):
                 elif scan:
                     self.scan_progress("Connection cancelled.")
                 return
+            uncertain_write = isinstance(error, RemoteWriteOutcomeUnknown)
+            rescanned = getattr(error, "snapshot", None) if uncertain_write else None
+            if rescanned is not None:
+                try:
+                    connection = self.connection()
+                    if self.snapshot_connection == (connection.host, connection.username):
+                        self.receive_scan(rescanned, connection, review=False)
+                    else:
+                        rescanned = None
+                except (ValueError, OSError):
+                    rescanned = None
             if scan:
                 self.scan_button.setText("Scan failed")
                 self.scan_progress(operation_error_message(error))
@@ -1813,12 +1864,32 @@ class Window(QMainWindow):
             dialog.setOption(QMessageBox.Option.DontUseNativeDialog, True)
             dialog.setTextFormat(Qt.TextFormat.PlainText)
             context = "Last step: " + failed_task.last_progress if failed_task is not None and failed_task.last_progress else ""
-            if not scan:
+            if uncertain_write:
+                context += ("\n\n" if context else "") + (
+                    "The printer was rescanned. Review the displayed file states before another action."
+                    if rescanned is not None else
+                    "The printer-side write is still running. Uncurser did not inspect intermediate files. "
+                    "Wait for it to finish, then scan before taking another action."
+                    if not error.scan_when_idle else
+                    "Uncurser will scan the printer after this message closes. Do not apply again until the scan completes.")
+            elif isinstance(error, RemoteOperationInProgress):
+                context += ("\n\n" if context else "") + "This step did not run. Wait for the other Uncurser operation to finish, then scan again."
+            elif not scan:
                 context += ("\n\n" if context else "") + "Scan the printer to check its current state before applying again."
             dialog.setInformativeText(context)
             details = failed_task.error_details if failed_task is not None else ""
             dialog.setDetailedText(details or type(error).__name__ + ": " + repr(error))
             dialog.exec()
+            if uncertain_write and rescanned is None and error.scan_when_idle and not self.closing:
+                try:
+                    connection = self.connection()
+                    if self.snapshot_connection != (connection.host, connection.username):
+                        raise ValueError("The selected printer changed. Scan it manually before applying again.")
+                    ignored = tuple(sorted(self.ignored_mods))
+                    self.run_task(lambda progress: engine.scan(connection, self.known_hosts, progress, ignored_mods=ignored),
+                                  lambda result: self.receive_scan(result, connection, review=True), scan=True)
+                except (ValueError, OSError) as error:
+                    self.scan_progress(str(error))
         task.signals.done.connect(finish)
         task.signals.error.connect(fail)
         if scan:
@@ -2400,6 +2471,8 @@ class Window(QMainWindow):
                 files.setText(text + (" · " + version if version else ""))
                 files.set_outdated(path in outdated_paths)
         minimum_enabled = self.toggle.isChecked() and not self.restore_pending
+        self.minimum_option.setVisible(minimum_enabled)
+        self.heat_item.update()
         self.minimum_toggle.applied = minimum_enabled and minimum_applied
         self.minimum_toggle.blockSignals(True)
         self.minimum_toggle.setChecked(minimum_enabled and (self.minimum_staged if self.minimum_staged is not None else minimum_applied))
@@ -2409,7 +2482,6 @@ class Window(QMainWindow):
                               and snapshot and snapshot.analysis.get("patchable") and not snapshot.backup_error)
         self.minimum_toggle.setEnabled(minimum_access)
         self.minimum_label.setEnabled(minimum_access)
-        self.minimum_description.setEnabled(minimum_access)
         self.minimum_pending.setVisible(self.minimum_staged is not None)
         self.heat_details.setEnabled(self.connected)
         self.mesh_details.setEnabled(self.connected)

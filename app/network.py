@@ -12,7 +12,7 @@ import websocket
 
 SUPPORTED_MODEL = "F008"
 SUPPORTED_MODEL_NAME = "K2 Plus"
-SUPPORTED_FIRMWARES = ("1.1.6.4", "1.1.7.0")
+SUPPORTED_FIRMWARES = ("1.1.6.4", "1.1.7.0", "1.1.8.0")
 
 
 def device_identity(status):

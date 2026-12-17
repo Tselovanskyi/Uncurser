@@ -15,7 +15,9 @@ from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 
 from . import fluidd_categories, fluidd_screws, kamp, mesh, mesh_temperature, mod_comments, mod_versions, mods, network, pa, recovery, screws, smoothing, stock, storage, warmup
-from .remote import APPLY_BATCH, CONFIG_TREE, Remote
+from .remote import (APPLY_BATCH, CONFIG_TREE, WRITE_HARD_TIMEOUT, WRITE_IDLE_TIMEOUT,
+                     WRITE_VERIFY_WAIT, Remote, RemoteOperationInProgress,
+                     RemoteWriteOutcomeUnknown)
 
 
 INCLUDE_STORAGE_ERROR = "Configuration includes could not be verified. Resolve the startup/include issue and scan again before moving backups."
@@ -621,8 +623,8 @@ def scan_pa(remote):
 
 def scan(connection, known_hosts, progress=lambda message: None, *, ignored_mods=(), unknown_paths=()):
     progress("Reading current printer files…")
-    with Remote(connection, known_hosts) as remote:
-        remote = storage.Reader(remote)
+    with Remote(connection, known_hosts) as base_remote, base_remote.read_session():
+        remote = storage.Reader(base_remote)
         status_result = Future()
         macro_result = Future()
         def read_status():
@@ -2412,47 +2414,101 @@ print(json.dumps(all(token in text for token in ("def check_cancel_running(","de
             if live_status.get("info") != fresh.status.get("info"):
                 raise ValueError("Printer startup error changed during Apply. Scan again before removing mods.")
         progress("Writing printer files…")
-        outcome = remote.python(APPLY_BATCH, {"files": items, "python_caches": python_caches, "moves": list(moves), "retire": list(retire),
-                                   "recovery_targets": recovery_targets,
-                                   "recovery_inventory": list(orphan_copies),
-                                   "fluidd_category": category,
-                                   "guards": guards, "patterns": patterns,
-                                   "verify_config": screws_desired is False or bool(unknown_removals),
-                                   "firmware": fresh.status["native"].get("modelVersion"),
-                                   "model": fresh.status["native"].get("model")})
+        response_unknown = None
+        try:
+            outcome = remote.python(APPLY_BATCH, {"files": items, "python_caches": python_caches, "moves": list(moves), "retire": list(retire),
+                                       "recovery_targets": recovery_targets,
+                                       "recovery_inventory": list(orphan_copies),
+                                       "fluidd_category": category,
+                                       "guards": guards, "patterns": patterns,
+                                       "verify_config": screws_desired is False or bool(unknown_removals),
+                                       "firmware": fresh.status["native"].get("modelVersion"),
+                                       "model": fresh.status["native"].get("model")},
+                                       timeout=WRITE_IDLE_TIMEOUT, hard_timeout=WRITE_HARD_TIMEOUT,
+                                       heartbeat=lambda seconds: progress(f"Writing printer files… ({seconds}s)"),
+                                       write_operation=True)
+        except RemoteWriteOutcomeUnknown as error:
+            response_unknown = error
+            outcome = None
+            progress("SSH response lost; checking the printer’s saved files…")
+    write_error = ""
+    if response_unknown is not None and not response_unknown.resume_if_verified:
+        detail = str(response_unknown.__cause__ or response_unknown).strip()
+        write_error = "The printer stopped this Apply: " + detail + ("" if detail.endswith((".", "!", "?")) else ".")
     progress("Verifying saved printer files…")
-    result = rescan(connection, known_hosts, scanned, progress)
+    try:
+        if response_unknown is not None:
+            with Remote(connection, known_hosts) as waiter:
+                waiter.wait_for_write_completion(
+                    WRITE_VERIFY_WAIT,
+                    progress=lambda: progress("Printer-side write is still running; waiting before verification…"))
+        result = rescan(connection, known_hosts, scanned, progress)
+    except RemoteOperationInProgress as error:
+        if response_unknown is not None:
+            raise RemoteWriteOutcomeUnknown(
+                "The printer-side write is still running. Uncurser did not inspect intermediate files; "
+                "wait for it to finish, then scan before taking another action.",
+                scan_when_idle=False) from response_unknown
+        raise
+    except Exception as error:
+        if isinstance(error, RemoteWriteOutcomeUnknown):
+            raise
+        if response_unknown is not None:
+            raise RemoteWriteOutcomeUnknown(
+                (write_error or "The printer stopped responding after a write.")
+                + " The saved files could not be checked; scan before another action: "
+                + (str(error) or type(error).__name__)) from response_unknown
+        raise
+
+    def verification_failed(message):
+        if response_unknown is not None:
+            raise RemoteWriteOutcomeUnknown(
+                "The SSH response was lost. A fresh scan found that the requested writes could not be fully "
+                "verified: " + message, snapshot=result) from response_unknown
+        raise RuntimeError(message)
+
+    if write_error:
+        raise RemoteWriteOutcomeUnknown(
+            write_error + " Uncurser rescanned the current files; review them before choosing another action.",
+            snapshot=result,
+            resume_if_verified=False) from response_unknown
+
     if category and (result.fluidd_error or result.fluidd_macros != category["value"]):
-        raise RuntimeError("Saved printer files, but Fluidd macro preferences could not be verified. Scan again before proceeding.")
-    if retire and set(outcome.get("retired", ())) != retired_paths:
-        raise RuntimeError("Backup cleanup did not complete. Scan the printer before applying again.")
-    if orphan_copies and (not {entry["path"] for entry in orphan_copies}.issubset(outcome.get("recovery_removed", ()))
+        verification_failed("Saved printer files, but Fluidd macro preferences could not be verified. Scan again before proceeding.")
+    if response_unknown is not None and result.storage_error:
+        verification_failed("Printer backup storage could not be verified after the lost SSH response: " + result.storage_error)
+    if retire and outcome is not None and set(outcome.get("retired", ())) != retired_paths:
+        verification_failed("Backup cleanup did not complete. Scan the printer before applying again.")
+    if orphan_copies and ((outcome is not None and not {entry["path"] for entry in orphan_copies}.issubset(outcome.get("recovery_removed", ())))
                           or any(entry in result.recovery_cleanup for entry in orphan_copies)):
-        raise RuntimeError("Recovery-copy cleanup could not be verified. Scan the printer before applying again.")
+        verification_failed("Recovery-copy cleanup could not be verified. Scan the printer before applying again.")
     moved_sources = {move["source"] for move in moves}
     if any(move["source"] in moved_sources for move in result.storage_moves):
-        raise RuntimeError("Backup storage migration could not be verified. Scan the printer before applying again.")
+        verification_failed("Backup storage migration could not be verified. Scan the printer before applying again.")
     if any(file_snapshot(result, pair["target"]).original_hash is not None
            or any(file_snapshot(result, pair["target"]).backup_guards.values()) for pair in retire):
-        raise RuntimeError("Backup cleanup could not be verified. Scan the printer before applying again.")
+        verification_failed("Backup cleanup could not be verified. Scan the printer before applying again.")
     for path, data in pending.items():
         value = file_snapshot(result, path)
         if value.sha256 != (mods.digest(data) if data is not None else None):
-            raise RuntimeError("A saved file changed after Apply. Rescan before proceeding.")
-    cleared = bool(outcome and outcome.get("cleared"))
-    moved = bool(outcome and outcome.get("moved"))
-    retired = bool(outcome and outcome.get("retired"))
-    recovery_removed = bool(outcome and outcome.get("recovery_removed"))
-    if not pending and not cleared and not moved and not retired and not recovery_removed:
+            verification_failed("A saved file changed after Apply. Rescan before proceeding.")
+    cleared = bool(outcome and outcome.get("cleared")) if outcome is not None else bool(python_caches)
+    moved = bool(outcome and outcome.get("moved")) if outcome is not None else bool(moves)
+    retired = bool(outcome and outcome.get("retired")) if outcome is not None else bool(retire)
+    recovery_removed = bool(outcome and outcome.get("recovery_removed")) if outcome is not None else bool(orphan_copies)
+    if not pending and not cleared and not moved and not retired and not recovery_removed and not category:
         return {"snapshot": result, "message": "Printer files already match the requested state.", "restarted": False, "written": False}
     power_cycle = any(path != mod_versions.TARGET for path in pending) or cleared
-    return {"snapshot": result, "message": "Saved and verified. Power cycle the printer before printing." if power_cycle
+    prefix = "Saved and verified after an SSH response timeout. " if response_unknown is not None else ""
+    return {"snapshot": result, "message": prefix + ("Power cycle the printer before printing." if power_cycle
             else "Obsolete or unusable backups removed; current backups relocated." if retired and moved
             else "Obsolete or unusable backups removed." if retired
             else "Backups and uninstall records saved in /mnt/UDISK/Uncurser/." if moved
             else "Recovery copies removed." if not pending and recovery_removed
+            else "Fluidd macro preferences saved." if category
             else "Uninstall records removed." if pending == {mod_versions.TARGET: None}
-            else "Version stamps and undo records saved.", "restarted": False, "written": True, "power_cycle": power_cycle}
+            else "Version stamps and undo records saved."), "restarted": False, "written": True, "power_cycle": power_cycle,
+            "response_recovered": response_unknown is not None}
 
 
 def apply(connection, known_hosts, scanned, desired, restore=False, full_risk=False,
@@ -2527,10 +2583,12 @@ def fix_issues(connection, known_hosts, scanned, progress=lambda message: None, 
     except Exception as error:
         # The cleanup already committed. Never roll old incompatible code back
         # over a successful repair, or claim a failed post-write scan wrote nothing.
-        try:
-            result["snapshot"] = rescan(connection, known_hosts, scanned, progress)
-        except Exception:
-            pass
+        result["snapshot"] = getattr(error, "snapshot", None) or result["snapshot"]
+        if getattr(error, "snapshot", None) is None:
+            try:
+                result["snapshot"] = rescan(connection, known_hosts, scanned, progress)
+            except Exception:
+                pass
         if install_started:
             result.update(write_uncertain=True, power_cycle=True)
         result.update(message="Cleanup completed.", repair_error="Reinstallation could not be verified: "

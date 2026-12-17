@@ -70,12 +70,12 @@ class StockRecoveryTests(unittest.TestCase):
         self.assertEqual(plan["files"][mesh_temperature.TARGET], source)
 
     def originals(self):
-        return stock(test_mod_versions.SOURCES)
+        return stock({**test_mod_versions.SOURCES, mods.SD_TARGET: test_mod_versions.SD_SOURCE})
 
     def first_three(self):
         current = test_untested_removal.stamped()
         files = working(current)
-        for path in test_mod_versions.SOURCES:
+        for path in (*test_mod_versions.SOURCES, mods.SD_TARGET):
             forget_original(files[path])
         return files
 

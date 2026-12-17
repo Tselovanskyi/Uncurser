@@ -49,6 +49,7 @@ def snapshot():
 class ReinstallCompatibilityTests(unittest.TestCase):
     def setUp(self):
         self.patches = [patch.object(mods, "REFERENCE_HASH", mods.digest(test_mod_versions.SOURCES[mods.TARGET])),
+                        patch.object(type(mods.SD), "REFERENCE_HASHES", frozenset((mods.SD.fingerprint(test_mod_versions.SD_SOURCE),))),
                         patch.object(mesh, "REFERENCE_HASH", mesh.fingerprint(test_screws.SOURCE)),
                         patch.object(mesh_temperature, "REFERENCE_HASH", mesh_temperature.fingerprint(test_mod_versions.SOURCES[mesh_temperature.TARGET])),
                         patch.object(smoothing, "REFERENCE_HASH", smoothing.fingerprint(test_smoothing_versions.originals()[smoothing.TARGET])),
@@ -130,7 +131,7 @@ class ReinstallCompatibilityTests(unittest.TestCase):
     def test_helper_reinstall_preserves_a_retained_mesh_mod_and_its_record(self):
         current = snapshot()
         records = engine.installed_records(current)
-        records[mods.TARGET] = mod_versions.capture(mods.TARGET, test_mod_versions.SOURCES[mods.TARGET], current.data)
+        records[mods.TARGET] = test_mod_versions.capture_record(current, mods.TARGET, firmware="1.1.7.0")
         records[mesh.TARGET] = mod_versions.capture(mesh.TARGET, test_screws.SOURCE,
                                                    mesh.transform(test_screws.SOURCE, True), firmware="1.1.7.0")
         for path, record in records.items():
@@ -166,8 +167,7 @@ class ReinstallCompatibilityTests(unittest.TestCase):
             with self.subTest(revision=revision):
                 current = snapshot()
                 records = engine.installed_records(current)
-                records[mods.TARGET] = mod_versions.capture(mods.TARGET, test_mod_versions.SOURCES[mods.TARGET], current.data,
-                                                           firmware="1.1.7.0")
+                records[mods.TARGET] = test_mod_versions.capture_record(current, mods.TARGET, firmware="1.1.7.0")
                 records[smoothing.TARGET]["firmware"] = "1.1.7.0"
                 if revision is not None:
                     records[mesh.TARGET] = mod_versions.capture(mesh.TARGET, test_screws.SOURCE,
@@ -183,8 +183,7 @@ class ReinstallCompatibilityTests(unittest.TestCase):
             with self.subTest(fault=fault):
                 current = snapshot()
                 records = engine.installed_records(current)
-                records[mods.TARGET] = mod_versions.capture(mods.TARGET, test_mod_versions.SOURCES[mods.TARGET], current.data,
-                                                           firmware="1.1.7.0")
+                records[mods.TARGET] = test_mod_versions.capture_record(current, mods.TARGET, firmware="1.1.7.0")
                 records[mesh.TARGET] = mod_versions.capture(mesh.TARGET, test_screws.SOURCE,
                                                            mesh.transform(test_screws.SOURCE, True), firmware="1.1.7.0")
                 records[smoothing.TARGET]["firmware"] = "1.1.7.0"

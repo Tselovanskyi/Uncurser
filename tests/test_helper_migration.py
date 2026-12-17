@@ -1,4 +1,5 @@
 """Legacy helper relocation preserves ownership, shared settings and originals."""
+import contextlib
 import base64
 import copy
 import json
@@ -6,7 +7,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from app import engine, fluidd_screws, mesh, mod_versions, mods, screws
+from app import engine, fluidd_screws, mesh, mod_comments, mod_versions, mods, screws, storage
 from app.config_blocks import LEGACY_SCREWS_INCLUDE
 from app.remote import APPLY_BATCH, Connection
 from tests import test_helper_versions, test_mods, test_screws
@@ -40,13 +41,21 @@ class HelperMigrationTests(unittest.TestCase):
         test_helper_versions.stamp(current, records)
         return before, current
 
+    def assert_update_unavailable(self, current):
+        """Update all must skip the helper and write nothing at its occupied new location."""
+        status = engine.update_statuses(current)[screws.PYTHON]
+        self.assertTrue(status["needed"])
+        self.assertFalse(status["available"])
+        self.assertIn("occupied", status["reason"])
+        self.assertEqual(engine.prepare_all(current, None, update=True), {})
+
     def test_update_relocates_owned_config_and_captures_only_new_scope(self):
         before, current = self.legacy_installed()
         old_proof = copy.deepcopy(current.screws.files[screws.LEGACY_CONFIG])
         pending = engine.prepare_all(current, None, update=True)
         self.assertIsNone(pending[screws.LEGACY_CONFIG])
-        self.assertEqual(pending[screws.CONFIG], screws.payload(screws.CONFIG))
-        self.assertEqual(pending[mesh.TARGET], screws.edit_include(before.mesh.data, True))
+        self.assertEqual(mod_comments.strip(pending[screws.CONFIG]), screws.payload(screws.CONFIG))
+        self.assertEqual(mod_comments.strip(pending[mesh.TARGET]), screws.edit_include(before.mesh.data, True))
         record = mod_versions.load(pending[mod_versions.TARGET])[screws.PYTHON]
         self.assertEqual(record["version"], mod_versions.VERSIONS[screws.PYTHON])
         self.assertEqual(set(record["files"]), set(mod_versions.FILES[screws.PYTHON]))
@@ -75,8 +84,7 @@ class HelperMigrationTests(unittest.TestCase):
         value.sha256 = mods.digest(value.data)
         value.analysis = {"known": False, "enabled": None, "patchable": False,
                           "label": "Unknown", "reason": "Unrelated occupied new destination"}
-        with self.assertRaises(ValueError):
-            engine.prepare_all(current, None, update=True)
+        self.assert_update_unavailable(current)
         pending = engine.prepare_all(current, None, screws_desired=False)
         self.assertNotIn(screws.CONFIG, pending)
         self.assertIsNone(pending[screws.LEGACY_CONFIG])
@@ -110,6 +118,8 @@ class HelperMigrationTests(unittest.TestCase):
                 return self
             def __exit__(self, *args):
                 pass
+            def read_session(self):
+                return contextlib.nullcontext()
             def prefetch(self, paths):
                 pass
             def read(self, name):
@@ -117,16 +127,15 @@ class HelperMigrationTests(unittest.TestCase):
                 return None if data is None else {'data': data, 'sha256': mods.digest(data)}
             def identity(self):
                 return {'history': True}
-            def python(self, *args):
-                return tree
+            def python(self, script, *args, **kwargs):
+                return [] if script == storage._RECOVERY_COPIES else tree
 
         with patch.object(engine, 'Remote', return_value=Reader()), \
                 patch.object(engine.network, 'status', return_value=current.status):
             scanned = engine.scan(Connection('192.0.2.1'), Path('unused'))
         self.assertTrue(scanned.screws.analysis['known'])
         self.assertTrue(scanned.screws.analysis['enabled'])
-        with self.assertRaises(ValueError):
-            engine.prepare_all(scanned, None, update=True)
+        self.assert_update_unavailable(scanned)
         pending = engine.prepare_all(scanned, None, screws_desired=False)
         self.assertNotIn(screws.CONFIG, pending)
         self.assertIsNone(pending[screws.LEGACY_CONFIG])
@@ -182,7 +191,7 @@ class HelperMigrationTests(unittest.TestCase):
         self.assertEqual(paths[-1], mod_versions.TARGET)
         target = next(item for item in request['files'] if item['path'] == screws.CONFIG)
         self.assertIsNone(target['expected'])
-        self.assertEqual(base64.b64decode(target['data']), screws.payload(screws.CONFIG))
+        self.assertEqual(mod_comments.strip(base64.b64decode(target['data'])), screws.payload(screws.CONFIG))
         self.assertTrue(result['written'])
 
 

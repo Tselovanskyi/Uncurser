@@ -60,14 +60,14 @@ class ReinstallScopeTests(unittest.TestCase):
                         patch.object(engine.network, "status", return_value=current.status), \
                         patch.object(engine, "Remote") as remote:
                     command = remote.return_value.__enter__.return_value.python
-                    command.side_effect = lambda program, payload=None: (
+                    command.side_effect = lambda program, payload=None, **_: (
                         {"saved": list(pending)} if program == APPLY_BATCH else True)
                     result = engine.apply(self.connection, Path("unused"), current, True, repair=self.repair)
                     batches = [call.args[1] for call in command.call_args_list if call.args[0] == APPLY_BATCH]
                 self.assertTrue(result["written"])
                 self.assertEqual(len(batches), 1)
                 items = {item["path"]: item for item in batches[0]["files"]}
-                self.assertEqual(set(items), {mods.TARGET, mod_versions.TARGET})
+                self.assertEqual(set(items), {*mods.FILES, mod_versions.TARGET})
                 records = mod_versions.load(base64.b64decode(items[mod_versions.TARGET]["data"]))
                 self.assertEqual(records[mesh.TARGET], retained)
                 self.assertEqual(records[mods.TARGET]["firmware"], "1.1.7.0")

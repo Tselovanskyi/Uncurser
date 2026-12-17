@@ -33,8 +33,8 @@ def inspect(files, defaults=None, records=None, **kwargs):
 
 class CommentRecoveryTests(unittest.TestCase):
     def test_single_file_mods_recover_and_do_not_mutate_input(self):
-        for module, source in ((mods, test_mods.SOURCE), (mesh, test_mesh.SOURCE),
-                               (mesh_temperature, test_mesh_temperature.SOURCE), (warmup, WARMUP)):
+        for module, source in ((mesh, test_mesh.SOURCE), (mesh_temperature, test_mesh_temperature.SOURCE),
+                               (warmup, WARMUP)):  # Two-file heating: tests/test_heating_recovery.py
             with self.subTest(module=module.TARGET):
                 data = module.transform(source, True)
                 files = {module.TARGET: file(marked(module.TARGET, data))}
@@ -167,8 +167,8 @@ class CommentRecoveryTests(unittest.TestCase):
         self.assertIn("unsupported mod revisions", plan["reason"])
 
     def test_recorded_rom_recovery_removes_only_selected_metadata(self):
-        for module, source in ((mods, test_mods.SOURCE), (mesh, test_mesh.SOURCE),
-                               (mesh_temperature, test_mesh_temperature.SOURCE), (warmup, WARMUP)):
+        for module, source in ((mesh, test_mesh.SOURCE), (mesh_temperature, test_mesh_temperature.SOURCE),
+                               (warmup, WARMUP)):  # Two-file heating: tests/test_heating_recovery.py
             with self.subTest(module=module.TARGET):
                 source = marked(screws.PYTHON, source, module.TARGET)
                 applied = marked(module.TARGET, module.transform(source, True))
@@ -182,8 +182,8 @@ class CommentRecoveryTests(unittest.TestCase):
                 self.assertIn(screws.PYTHON, mod_comments.read(plan["files"][module.TARGET]))
 
     def test_recorded_native_removal_allows_only_missing_own_supplemental_metadata(self):
-        for module, source in ((mods, test_mods.SOURCE), (mesh, test_mesh.SOURCE),
-                               (mesh_temperature, test_mesh_temperature.SOURCE), (warmup, WARMUP)):
+        for module, source in ((mesh, test_mesh.SOURCE), (mesh_temperature, test_mesh_temperature.SOURCE),
+                               (warmup, WARMUP)):  # Two-file heating: tests/test_heating_recovery.py
             with self.subTest(module=module.TARGET):
                 body = module.transform(source, True)
                 record = mod_versions.capture(module.TARGET, source, marked(module.TARGET, body), firmware=IDENTITY[1])

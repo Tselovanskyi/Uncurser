@@ -4,7 +4,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from app import engine, fluidd_screws, mesh, mesh_temperature, mod_versions, mods, screws, smoothing
+from app import engine, fluidd_screws, mesh, mesh_temperature, mod_comments, mod_versions, mods, screws, smoothing
 from app.remote import APPLY_BATCH, Connection
 from tests import test_helper_versions, test_mod_versions, test_smoothing_versions, test_untested_removal
 
@@ -50,7 +50,7 @@ class UntestedInstallTests(unittest.TestCase):
                 patch.object(engine.network, "status", return_value=current.status), \
                 patch.object(engine, "Remote") as remote:
             command = remote.return_value.__enter__.return_value.python
-            def execute(program, request=None):
+            def execute(program, request=None, **_):
                 return {"saved": list(pending)} if program == APPLY_BATCH else capabilities
             command.side_effect = execute
             result = engine.apply(Connection("192.0.2.1"), Path("unused"), current, desired, **options)
@@ -66,13 +66,17 @@ class UntestedInstallTests(unittest.TestCase):
         records = mod_versions.load(pending[mod_versions.TARGET])
         self.assertEqual(set(records), set(test_mod_versions.SOURCES))
         for path, original in test_mod_versions.SOURCES.items():
-            self.assertEqual(mod_versions.undo(pending[path], records[path]), original)
+            if path == mods.TARGET:
+                installed = {name: pending[name] for name in mods.FILES}
+                self.assertEqual(mod_versions.undo_files(path, installed, records[path]), engine.heating_current(current))
+            else:
+                self.assertEqual(mod_versions.undo(pending[path], records[path]), original)
         request, calls = self.apply_request(current, desired=True, mesh_desired=True, temperature_desired=True)
         self.assertEqual(len(calls), 2)  # Native cancellation support, then the batch.
         items = {item["path"]: item for item in request["files"]}
         self.assertIn(["bed_mesh", "speed", "600"], items[mesh.TARGET]["settings"])
         self.assertIn(["bed_mesh", "probe_count", "9,9"], items[mesh.TARGET]["settings"])
-        self.assertTrue(any(mesh_temperature.ENABLED_CONDITION in value for _, _, value in items[mesh_temperature.TARGET]["settings"]))
+        self.assertTrue(any(mesh_temperature.ENABLED_INITIALIZER in value for _, _, value in items[mesh_temperature.TARGET]["settings"]))
         self.assertEqual(request["files"][-1]["path"], mod_versions.TARGET)
 
     def test_verified_installed_mod_update_changes_revision_without_duplicating_code(self):
@@ -80,20 +84,22 @@ class UntestedInstallTests(unittest.TestCase):
         existing = mod_versions.load(current.versions.data)
         for record in existing.values():
             record["firmware"] = "1.1.7.0"
+        existing[mods.TARGET]["version"] = "0.1.18"  # Same code, older revision label.
         test_helper_versions.stamp(current, existing)
-        with patch.dict(mod_versions.VERSIONS, {mods.TARGET: "0.1.16"}):
-            pending = engine.prepare_all(current, None, update=True)
+        pending = engine.prepare_all(current, None, update=True)
         records = mod_versions.load(pending[mod_versions.TARGET])
-        self.assertEqual(records[mods.TARGET]["version"], "0.1.16")
-        self.assertEqual(pending[mods.TARGET], current.data)
+        self.assertEqual(records[mods.TARGET]["version"], mod_versions.VERSIONS[mods.TARGET])
+        self.assertEqual(mod_comments.strip(pending[mods.TARGET]), mod_comments.strip(current.data))
         for insertion in mods.INSERTIONS:
             self.assertEqual(pending[mods.TARGET].decode().count(insertion.marked), 1)
-        self.assertEqual(mod_versions.undo(pending[mods.TARGET], records[mods.TARGET]), current.original)
+        installed = {name: pending[name] for name in mods.FILES}
+        self.assertEqual(mod_versions.undo_files(mods.TARGET, installed, records[mods.TARGET]),
+                         engine.heating_originals(current))
 
     def test_helper_removal_and_mesh_install_compose_one_shared_file(self):
         before, current = self.helper()
         pending = engine.prepare_all(current, None, mesh_desired=True, screws_desired=False)
-        self.assertEqual(pending[mesh.TARGET], mesh.transform(before.mesh.data, True))
+        self.assertEqual(mod_comments.strip(pending[mesh.TARGET]), mesh.transform(before.mesh.data, True))
         self.assertIsNone(pending[screws.PYTHON])
         self.assertIsNone(pending[screws.CONFIG])
         self.assertEqual(pending[fluidd_screws.TARGET], before.screws.frontend[fluidd_screws.TARGET].data)
@@ -170,9 +176,9 @@ class UntestedInstallTests(unittest.TestCase):
         existing = mod_versions.load(current.versions.data)
         for record in existing.values():
             record["firmware"] = "1.1.7.0"
+        existing[screws.PYTHON]["version"] = "0.1.15"  # An older helper revision.
         test_helper_versions.stamp(current, existing)
-        with patch.dict(mod_versions.VERSIONS, {screws.PYTHON: "0.1.16"}), \
-                patch.object(fluidd_screws, "GRID_RENDER", fluidd_screws.GRID_RENDER + "/* next helper revision */"):
+        with patch.object(fluidd_screws, "GRID_RENDER", fluidd_screws.GRID_RENDER + "/* next helper revision */"):
             pending = engine.prepare_all(current, None, update=True)
             request, _ = self.apply_request(current, update=True)
         self.assertIn(b"next helper revision", pending[fluidd_screws.TARGET])
@@ -184,7 +190,7 @@ class UntestedInstallTests(unittest.TestCase):
             text = text.replace(before, after, 1)
         self.assertEqual(text.encode(), pending[fluidd_screws.TARGET])
         records = mod_versions.load(pending[mod_versions.TARGET])
-        self.assertEqual(records[screws.PYTHON]["version"], "0.1.16")
+        self.assertEqual(records[screws.PYTHON]["version"], mod_versions.VERSIONS[screws.PYTHON])
 
 
 if __name__ == "__main__":

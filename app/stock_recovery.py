@@ -225,7 +225,7 @@ def recorded_undo(data, reference, entry, owner):
         elif (text.count(after) == 0 and mod_versions.optional_metadata_change(change, owner)
               and owner not in mod_comments.read(text.encode("utf-8"))):
             continue
-        elif mod_versions.restored_region(text, before, after, stock_text):
+        elif mod_versions.restored_region(text, before, after, stock_text, entry["undo"]):
             continue
         else:
             raise ValueError("The owned code was edited or is ambiguously incomplete.")

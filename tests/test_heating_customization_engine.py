@@ -1,5 +1,6 @@
 """Minimum-chamber customization, two-file ownership and legacy heat updates."""
 import base64
+import contextlib
 import copy
 import json
 from pathlib import Path
@@ -7,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from app import engine, mesh, mod_comments, mod_versions, mods
-from app.remote import Connection
+from app.remote import Connection, RemoteWriteOutcomeUnknown
 from tests.test_mod_comments_engine import installed
 from tests import test_mesh
 
@@ -90,6 +91,8 @@ def rescan(current, *, stock=None):
             return self
         def __exit__(self, *args):
             return None
+        def read_session(self):
+            return contextlib.nullcontext()
         def prefetch(self, paths):
             pass
         def identity(self):
@@ -417,6 +420,28 @@ class HeatingCustomizationEngineTests(unittest.TestCase):
                         engine.apply(Connection("192.0.2.1"), ROOT / "build/unused-known-hosts",
                                      current, None, minimum_desired=False)
                     remote.assert_not_called()
+
+    def test_printer_error_names_its_real_reason_after_the_rescan(self):
+        before = snapshot()
+        before.status["native"]["deviceState"] = 0
+        before.identity = {"history": True}
+        for detail in ("ValueError: Fluidd macro preferences changed; scan again",
+                       "ValueError: Apply was interrupted; some changes may remain. Rescan: /example.py"):
+            for reconnected in (True, False):
+                with self.subTest(detail=detail, reconnected=reconnected):
+                    failure = RemoteWriteOutcomeUnknown("generic", resume_if_verified=False)
+                    failure.__cause__ = RuntimeError(detail)
+                    after = before if reconnected else OSError("offline")
+                    with patch.object(engine, "rescan", side_effect=[copy.deepcopy(before), after]), \
+                            patch.object(engine, "Remote") as remote, \
+                            patch.object(engine.network, "require_idle"), \
+                            patch.object(engine.network, "status", return_value=before.status), \
+                            self.assertRaises(RemoteWriteOutcomeUnknown) as raised:
+                        remote.return_value.__enter__.return_value.python.side_effect = [True, failure]
+                        remote.return_value.__exit__.return_value = False
+                        engine.apply(Connection("192.0.2.1"), ROOT / "build/unused-known-hosts", before, True)
+                    self.assertIn(detail, str(raised.exception))
+                    self.assertIs(raised.exception.snapshot, before if reconnected else None)
 
 
 if __name__ == "__main__":

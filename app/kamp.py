@@ -8,7 +8,7 @@ BINARY = True
 REFERENCE_HASH = "177f2cd0aeefb292b6c1da3d13b1d42ed2a29d30beb752f40f826345de7a870f"
 ENABLED_HASH = "00349dbd72f0923f916aedf46be903a47369141be8b9e041c46acaf298b6243c"
 FILE_SIZE = 1298608
-# Validated for the byte-identical native module in firmware 1.1.6.4 and 1.1.7.0.
+# The printer's 1.1.8.0 native module also matches this verified baseline hash.
 PATCHES = (
     (0x44, bytes.fromhex("b8421300b8421300"), bytes.fromhex("1043130010431300")),
     (0x47f00, bytes.fromhex("0700a0e1"), bytes.fromhex("ecb003ea")),

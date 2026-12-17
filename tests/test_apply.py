@@ -16,6 +16,7 @@ from app import engine, mod_versions, mods
 from app.mods import digest
 from app.remote import APPLY_BATCH, Connection
 from tests import test_mods
+from tests.test_chamber_minimum import SD_SOURCE
 
 
 class ApplyTests(unittest.TestCase):
@@ -99,11 +100,14 @@ class ApplyWithoutRestartTests(unittest.TestCase):
         status = {"native": {"model": "F008", "modelVersion": "1.1.6.4"}}
         before = engine.Snapshot(old, digest(old), {"enabled": False, "known": True, "patchable": True}, None, None, "",
                                  status, "", {"history": True}, 0)
+        before.heating_sd = engine.MeshSnapshot(SD_SOURCE, digest(SD_SOURCE), mods.SD.inspect(SD_SOURCE))
         after = engine.Snapshot(new, digest(new), {"enabled": True}, old, digest(old), "",
                                 status, "", {"history": True}, 1)
         prepared = engine.prepare_all(before, True)
         after.data = prepared[mods.TARGET]
         after.sha256 = digest(after.data)
+        sd = prepared[mods.SD_TARGET]
+        after.heating_sd = engine.MeshSnapshot(sd, digest(sd), mods.SD.inspect(sd, SD_SOURCE), SD_SOURCE, digest(SD_SOURCE))
         ledger = prepared[mod_versions.TARGET]
         after.versions = engine.MeshSnapshot(ledger, digest(ledger),
             {"known": True, "enabled": True, "patchable": True},
@@ -114,12 +118,12 @@ class ApplyWithoutRestartTests(unittest.TestCase):
              patch.object(engine.network, "status", return_value=status), \
              patch.object(engine.network, "http") as http:
             remote.return_value.__enter__.return_value.python.return_value = {
-                "saved": [mods.TARGET, mod_versions.TARGET], "cleared": []}
+                "saved": list(prepared), "cleared": []}
             result = engine.apply(Connection("192.0.2.1"), Path("unused"), before, True)
         self.assertEqual(scan.call_count, 2)
         script, request = remote.return_value.__enter__.return_value.python.call_args.args
         self.assertEqual(script, APPLY_BATCH)
-        self.assertEqual([item["path"] for item in request["files"]], [mods.TARGET, mod_versions.TARGET])
+        self.assertEqual([item["path"] for item in request["files"]], [mods.TARGET, mods.SD_TARGET, mod_versions.TARGET])
         self.assertEqual(request["recovery_targets"], {path: digest(data) for path, data in prepared.items()})
         http.assert_not_called()
         self.assertIs(result["snapshot"], after)

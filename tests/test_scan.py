@@ -1,4 +1,5 @@
 """Read-only scan batching/concurrency checks using synthetic printer files."""
+import contextlib
 import base64
 import json
 from pathlib import Path
@@ -20,12 +21,15 @@ def documents():
     files, versions = {}, {}
     for path, original in test_mod_versions.SOURCES.items():
         module = mod_versions.MODULES[path]
-        applied = engine.file_snapshot(current, path).data
-        files[path] = applied
+        versions[path] = test_mod_versions.capture_record(current, path, original)
+        files[path] = engine.file_snapshot(current, path).data
         files[module.ORIGINAL] = original
         files[module.MANIFEST] = json.dumps(dict(path=path, sha256=mods.digest(original),
             mode=0o644, uid=0, gid=0, model="F008", firmware="1.1.6.4")).encode()
-        versions[path] = mod_versions.capture(path, original, applied)
+    files[mods.SD_TARGET] = current.heating_sd.data
+    files[mods.SD.ORIGINAL] = current.heating_sd.original
+    files[mods.SD.MANIFEST] = json.dumps(dict(path=mods.SD_TARGET, sha256=current.heating_sd.original_hash,
+        mode=0o644, uid=0, gid=0, model="F008", firmware="1.1.6.4")).encode()
     files[mod_versions.TARGET] = mod_versions.dump(versions)
     files[mod_versions.ORIGINAL] = b""
     files[mod_versions.MANIFEST] = json.dumps(dict(path=mod_versions.TARGET,
@@ -50,6 +54,8 @@ class Reader:
     def __exit__(self, *args):
         return None
 
+    def read_session(self):
+        return contextlib.nullcontext()
     def prefetch(self, paths):
         self.commands.append("prefetch")
         self.paths = tuple(paths)
@@ -141,6 +147,11 @@ class ScanTests(unittest.TestCase):
                     mesh.ORIGINAL, mesh.MANIFEST, mesh_temperature.TARGET, mesh_temperature.ORIGINAL, mesh_temperature.MANIFEST,
                     fluidd_screws.INDEX, mod_versions.TARGET, mod_versions.ORIGINAL, mod_versions.MANIFEST}
         expected.add(mesh.TARGET)
+        for module in (mods.SD, engine.warmup, engine.kamp):
+            expected.update((module.TARGET, module.ORIGINAL, module.MANIFEST))
+        expected.update(engine.pa.DEPENDENCIES)
+        for path in engine.pa.FILES:
+            expected.update((path, storage.original(path), storage.original(path) + ".json"))
         expected.update((screws.LEGACY_FILE.TARGET, screws.LEGACY_FILE.ORIGINAL, screws.LEGACY_FILE.MANIFEST,
                          engine.smoothing.TARGET, engine.smoothing.ORIGINAL, engine.smoothing.MANIFEST,
                          engine.smoothing.HOMING.TARGET, engine.smoothing.HOMING.ORIGINAL, engine.smoothing.HOMING.MANIFEST))
@@ -310,7 +321,8 @@ class ScanTests(unittest.TestCase):
         self.assertFalse(result.analysis["patchable"])
         self.assertEqual(engine.version_details(result, mods.TARGET), "Unknown version")
         self.assertTrue(result.mesh_temperature.analysis["known"])
-        self.assertEqual(engine.version_details(result, mesh_temperature.TARGET), "v0.1.5")
+        self.assertEqual(engine.version_details(result, mesh_temperature.TARGET),
+                         "v" + mod_versions.VERSIONS[mesh_temperature.TARGET])
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ import hashlib
 import json
 import shlex
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,6 +27,23 @@ class NewHostKey(Exception):
         self.hostname, self.key = hostname, key
         self.fingerprint = "SHA256:" + base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip("=")
         super().__init__(f"{hostname}\n{key.get_name()}\n{self.fingerprint}")
+
+
+class RemoteWriteOutcomeUnknown(RuntimeError):
+    """The printer may have committed a write before SSH stopped responding."""
+
+    def __init__(self, message, snapshot=None, *, resume_if_verified=True, scan_when_idle=True):
+        super().__init__(message)
+        self.snapshot = snapshot
+        self.resume_if_verified = resume_if_verified
+        self.scan_when_idle = scan_when_idle
+
+
+class RemoteOperationInProgress(RuntimeError):
+    """Another Uncurser read or write session currently owns the printer lock."""
+
+    def __init__(self):
+        super().__init__("Another Uncurser operation is using the printer. This step did not run; wait for it to finish, then retry.")
 
 
 class AskHostKey(paramiko.MissingHostKeyPolicy):
@@ -93,7 +111,7 @@ print(json.dumps(dict(files=files,patterns=patterns)))
 # O_EXCL creation prevents a second app from overwriting the original baseline.
 # Multiple staged mods share preflight, backup and candidate preparation. Renames
 # are atomic per file; ordinary failures roll back only files still matching us.
-APPLY_BATCH = '''import os,sys,json,base64,hashlib,stat,uuid,ast,glob,fnmatch,configparser,re,posixpath
+APPLY_BATCH = '''import os,sys,json,base64,hashlib,stat,uuid,ast,glob,fnmatch,configparser,re,posixpath,threading
 r=json.load(sys.stdin); items=r["files"]; prepared=[]; replaced=[]; caches=[]; cleared=[]
 ROOT="/mnt/UDISK/Uncurser"; migrations=[]; copied=[]; removed=[]; migration_temps=[]; retirements=[]; retired=[]
 recovery_copies=[]; recovery_removed=[]
@@ -247,6 +265,14 @@ def retirement_guard(item):
  if item in retired:
   if os.path.lexists(path): raise ValueError("Retired original was recreated: "+path)
  elif fingerprint(read(path))!=item["sha256"] or (item["sha256"] is not None and fileattrs(path)!=item["attrs"]): raise ValueError("Old original backup changed since scan: "+path)
+_heartbeat_stop=threading.Event(); _heartbeat_lock=threading.Lock()
+def _heartbeat():
+ while not _heartbeat_stop.wait(5):
+  with _heartbeat_lock:
+   if _heartbeat_stop.is_set(): return
+   try: print("__UNCURSER_APPLY_HEARTBEAT__",flush=True)
+   except OSError: return
+threading.Thread(target=_heartbeat,daemon=True).start()
 try:
  if database is not None:
   if not isinstance(database,dict) or set(database)!={"expected","value"} or any(value is not None and not isinstance(value,dict) for value in database.values()): raise ValueError("Invalid Fluidd category change")
@@ -412,7 +438,7 @@ try:
      source=item["stock_source"]; expected=item["stock_hash"]
      if not source.startswith("/rom/") or os.path.normpath(source)!=source or source not in r.get("guards",{}) or r["guards"][source]!=expected: raise ValueError("Missing verified stock firmware guard")
      if item["kind"] not in ("python","config","javascript","binary") or fingerprint(read(source))!=expected: raise ValueError("Stock firmware source changed")
-    if new is None and (expected is not None or (os.path.basename(p) not in ("screws_tilt_adjust.py","screws_tilt_adjust.cfg") and p not in ADDED_BINARIES)): raise ValueError("Stock firmware does not prove this helper file absent")
+     if new is None and (expected is not None or (os.path.basename(p) not in ("screws_tilt_adjust.py","screws_tilt_adjust.cfg") and p not in ADDED_BINARIES)): raise ValueError("Stock firmware does not prove this helper file absent")
     elif item["recovery"]=="records":
      if p!=os.path.join(ROOT,"Uncurser_mods.json") or item["kind"]!="json": raise ValueError("Invalid recovery record update")
      before=json.loads(old.decode("utf-8")); after=json.loads(new.decode("utf-8")) if new is not None else {"mods":{}}
@@ -577,7 +603,7 @@ try:
  for target,expected in targets.items():
   if fingerprint(read(target))!=expected: raise ValueError("Working file changed after recovery cleanup: "+target)
  if database is not None and fluidd()!=database["value"]: raise ValueError("Fluidd macro preferences changed during recovery cleanup")
- print(json.dumps(dict(saved=[item["path"] for item in replaced],cleared=[item["path"] for item in cleared],moved=[dict(source=move["source"],destination=move["destination"]) for move in migrations],retired=[item["path"] for item in retired],recovery_removed=[copy["path"] for copy in recovery_removed])))
+ outcome=json.dumps(dict(saved=[item["path"] for item in replaced],cleared=[item["path"] for item in cleared],moved=[dict(source=move["source"],destination=move["destination"]) for move in migrations],retired=[item["path"] for item in retired],recovery_removed=[copy["path"] for copy in recovery_removed]))
 except Exception as error:
  failures=[]
  # Restore retired recovery data before attempting any working-file rollback.
@@ -663,11 +689,16 @@ except Exception as error:
  if failures: raise ValueError("Apply was interrupted; some changes may remain. Rescan: "+", ".join(failures)) from error
  raise
 finally:
+ _heartbeat_stop.set()
  for item in prepared+caches:
   for temporary in (item["tmp"],item.get("rollback")):
    if temporary and os.path.exists(temporary): os.unlink(temporary)
  for temporary in migration_temps:
   if os.path.lexists(temporary): os.unlink(temporary)
+# Everything is committed and verified: a lost SSH reader must not undo it.
+with _heartbeat_lock:
+ try: print(outcome,flush=True)
+ except OSError: pass
 '''
 
 
@@ -678,7 +709,109 @@ def _ssh_error_message(error, operation):
 
 # Keep SSH's command request short. Source is decoded and executed in memory;
 # the program reads its unchanged JSON request from the rest of stdin.
-PYTHON_BOOTSTRAP = 'import sys,json;exec(compile(json.loads(sys.stdin.readline()),"<uncurser>","exec"))'
+# Lock the existing /tmp directory itself so scans never create a lock file.
+# Receive the whole request before locking, and send scan data after unlocking,
+# so a dead SSH connection cannot leave the printer locked.
+PYTHON_BOOTSTRAP = '''import sys,json,os,io,fcntl
+source=json.loads(sys.stdin.readline()); mode=sys.argv[1]; output=sys.stdout
+if mode not in ("read","write","session"): raise ValueError("Invalid Uncurser operation mode")
+if mode!="session": sys.stdin=io.StringIO(sys.stdin.read())
+lock=os.open("/tmp",os.O_RDONLY)
+try:
+ try: fcntl.flock(lock,(fcntl.LOCK_EX if mode=="write" else fcntl.LOCK_SH)|fcntl.LOCK_NB)
+ except BlockingIOError:
+  print("__UNCURSER_PRINTER_OPERATION_IN_PROGRESS__",flush=True); sys.exit(75)
+ if mode=="read": sys.stdout=io.StringIO()
+ exec(compile(source,"<uncurser>","exec"),{"__name__":"__main__"})
+finally:
+ os.close(lock); captured,sys.stdout=sys.stdout,output
+if mode=="read": print(captured.getvalue(),end="",flush=True)
+'''
+# The session keeps its lock only while the app keeps sending keepalives.
+READ_SESSION = '''import os,select,sys
+print("__UNCURSER_READ_SESSION_LOCKED__",flush=True)
+while select.select([0],[],[],30)[0]:
+ if not os.read(0,4096): break
+else: sys.exit(74)
+'''
+PRINTER_OPERATION_IN_PROGRESS = b"__UNCURSER_PRINTER_OPERATION_IN_PROGRESS__"
+READ_SESSION_LOCKED = b"__UNCURSER_READ_SESSION_LOCKED__"
+WRITE_IDLE_TIMEOUT = 180
+WRITE_HARD_TIMEOUT = 300
+WRITE_VERIFY_WAIT = 60
+SESSION_EXIT_WAIT = 10
+SESSION_KEEPALIVE = 5
+
+
+def _exec_command(client, command, timeout):
+    """Run a command with byte output; Paramiko's default readline() returns text."""
+    stdin, stdout, stderr = client.exec_command(command, timeout=timeout)
+    channel = stdout.channel
+    return stdin, channel.makefile("rb"), channel.makefile_stderr("rb")
+
+
+def _exit_status(channel, timeout):
+    """Return None if a stalled printer does not report an exit status in time."""
+    deadline = time.monotonic() + timeout
+    while not channel.exit_status_ready():
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.02)
+    return channel.recv_exit_status()
+
+
+class _ReadLockSession:
+    """Hold one shared printer lock across all commands in a complete scan."""
+
+    def __init__(self, remote):
+        self.remote = remote
+        self.stdin = self.stdout = self.stderr = None
+        self._finished = threading.Event()
+
+    def _keep_alive(self):
+        while not self._finished.wait(SESSION_KEEPALIVE):
+            try:
+                self.stdout.channel.sendall(b"\n")
+            except Exception:
+                return  # The scan's own commands report a lost connection.
+
+    def __enter__(self):
+        command = "python3 -B -c " + shlex.quote(PYTHON_BOOTSTRAP) + " session"
+        try:
+            self.stdin, self.stdout, self.stderr = _exec_command(self.remote.client, command, 30)
+            self.stdin.write(json.dumps(READ_SESSION) + "\n")
+            self.stdin.flush()
+            marker = self.stdout.readline(256).strip()
+            if marker == PRINTER_OPERATION_IN_PROGRESS:
+                raise RemoteOperationInProgress
+            if marker != READ_SESSION_LOCKED:
+                detail = self.stderr.read(128 * 1024).decode("utf-8", errors="replace").strip()
+                code = _exit_status(self.stdout.channel, SESSION_EXIT_WAIT)
+                raise RuntimeError(detail or f"Could not start a printer read session ({code}).")
+            threading.Thread(target=self._keep_alive, daemon=True, name="printer-read-session").start()
+            return self
+        except Exception as error:
+            if self.stdout is not None:
+                self.stdout.channel.close()
+            if isinstance(error, (TimeoutError, EOFError)) and not str(error).strip():
+                raise RuntimeError(_ssh_error_message(error, "starting a read session")) from error
+            raise
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self._finished.set()
+        channel = self.stdout.channel
+        try:
+            # After a failed scan, close at once and keep its original error.
+            if exc_type is None:
+                channel.shutdown_write()
+                # No status in time means the session is still alive, so its
+                # lock covered the whole scan; closing the channel ends it.
+                status = _exit_status(channel, SESSION_EXIT_WAIT)
+                if status:
+                    raise RuntimeError(f"The printer read session ended unexpectedly ({status}).")
+        finally:
+            channel.close()
+        return False
 
 
 class Remote:
@@ -708,11 +841,35 @@ class Remote:
         self._read_cache = {}
         self.client.close()
 
-    def python(self, program: str, payload=None, timeout=30, *, max_output_bytes=8 * 1024 * 1024):
+    def read_session(self):
+        return _ReadLockSession(self)
+
+    def wait_for_write_completion(self, timeout, progress=None, poll_interval=5):
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                self.python('import json;print(json.dumps(True))')
+                return
+            except RemoteOperationInProgress:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+                if progress is not None:
+                    progress()
+                time.sleep(min(poll_interval, remaining))
+
+    def python(self, program: str, payload=None, timeout=30, *, max_output_bytes=8 * 1024 * 1024,
+               hard_timeout=None, heartbeat=None, write_operation=False):
         if not isinstance(max_output_bytes, int) or max_output_bytes <= 0:
             raise ValueError("The printer output limit must be a positive byte count.")
+        if hard_timeout is not None and (not isinstance(hard_timeout, (int, float)) or hard_timeout <= 0):
+            raise ValueError("The printer command deadline must be positive.")
+        started = time.monotonic()
+        deadline = started + hard_timeout if hard_timeout is not None else None
         try:
-            stdin, stdout, stderr = self.client.exec_command("python3 -B -c " + shlex.quote(PYTHON_BOOTSTRAP), timeout=timeout)
+            mode = "write" if write_operation else "read"
+            command = "python3 -B -c " + shlex.quote(PYTHON_BOOTSTRAP) + " " + mode
+            stdin, stdout, stderr = _exec_command(self.client, command, timeout)
         except (TimeoutError, EOFError) as error:
             if str(error).strip():
                 raise
@@ -721,16 +878,35 @@ class Remote:
             stdin.write(json.dumps(program) + "\n" + json.dumps(payload or {})); stdin.flush(); stdin.channel.shutdown_write()
         except Exception as error:
             stdout.channel.close()
+            if write_operation:
+                raise RemoteWriteOutcomeUnknown(
+                    "The SSH connection stopped while sending a printer write command. "
+                    "Some or all changes may have been saved; rescan before another write.") from error
             if isinstance(error, (TimeoutError, EOFError)) and not str(error).strip():
                 raise RuntimeError(_ssh_error_message(error, "sending command data")) from error
             raise
 
-        def bounded(stream, limit):
-            chunks, size = [], 0
+        def bounded(stream, limit, *, read_heartbeats=False, tolerate_idle=False):
+            chunks, size, wire_size = [], 0, 0
             while True:
-                chunk = stream.read(64 * 1024)
+                try:
+                    chunk = stream.readline(64 * 1024)
+                except TimeoutError:
+                    if tolerate_idle and (deadline is None or time.monotonic() < deadline):
+                        continue
+                    raise
                 if not chunk:
                     return b"".join(chunks)
+                wire_size += len(chunk)
+                if wire_size > limit + 128 * 1024:
+                    raise RuntimeError("Printer command output exceeds the supported size.")
+                if read_heartbeats and chunk.strip() == b"__UNCURSER_APPLY_HEARTBEAT__":
+                    elapsed = int(time.monotonic() - started)
+                    if deadline is not None and time.monotonic() >= deadline:
+                        raise TimeoutError("Printer write exceeded its five-minute deadline.")
+                    if heartbeat is not None:
+                        heartbeat(elapsed)
+                    continue
                 size += len(chunk)
                 if size > limit:
                     raise RuntimeError("Printer command output exceeds the supported size.")
@@ -739,7 +915,7 @@ class Remote:
         error_result, error_done = {}, threading.Event()
         def read_error():
             try:
-                error_result["data"] = bounded(stderr, 128 * 1024)
+                error_result["data"] = bounded(stderr, 128 * 1024, tolerate_idle=deadline is not None)
             except Exception as exc:
                 error_result["error"] = exc
                 stdout.channel.close()
@@ -748,24 +924,54 @@ class Remote:
         reader = threading.Thread(target=read_error, daemon=True)
         reader.start()
         try:
-            output = bounded(stdout, max_output_bytes)
+            output = bounded(stdout, max_output_bytes, read_heartbeats=True)
             if not error_done.wait(timeout):
+                if write_operation:
+                    raise RemoteWriteOutcomeUnknown(
+                        "The printer stopped responding after a write command. "
+                        "Some or all changes may have been saved; rescan before another write.")
                 raise RuntimeError("Timed out reading the printer command response.")
             if "error" in error_result:
                 raise error_result["error"]
             error = error_result["data"]
             code = stdout.channel.recv_exit_status()
+        except RemoteWriteOutcomeUnknown:
+            raise
         except (TimeoutError, EOFError) as error:
+            if write_operation:
+                raise RemoteWriteOutcomeUnknown(
+                    _ssh_error_message(error, "reading the command response") +
+                    " The printer may have saved some or all changes; its state must be rescanned.") from error
             if str(error).strip():
                 raise
             raise RuntimeError(_ssh_error_message(error, "reading the command response")) from error
+        except Exception as error:
+            if write_operation:
+                raise RemoteWriteOutcomeUnknown(
+                    "The printer's write response could not be read. Its saved file state must be rescanned.") from error
+            raise
         finally:
             stdout.channel.close()
             reader.join(timeout=0.1)
+        if output.strip() == PRINTER_OPERATION_IN_PROGRESS:
+            raise RemoteOperationInProgress
         if code:
             message = error.decode("utf-8", errors="replace").strip().splitlines()
-            raise RuntimeError(message[-1] if message else f"Printer command failed ({code})")
-        return json.loads(output)
+            detail = message[-1] if message else f"Printer command failed ({code})"
+            if write_operation:
+                raise RemoteWriteOutcomeUnknown(
+                    "The printer returned an error after a write command: " + detail +
+                    " Its saved file state must be rescanned.",
+                    resume_if_verified=code < 0) from RuntimeError(detail)
+            raise RuntimeError(detail)
+        try:
+            return json.loads(output)
+        except (TypeError, ValueError) as error:
+            if write_operation:
+                raise RemoteWriteOutcomeUnknown(
+                    "The printer closed the write command without a valid result. "
+                    "Its saved file state must be rescanned.") from error
+            raise
 
     def prefetch(self, paths):
         self._read_cache = {}

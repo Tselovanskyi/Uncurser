@@ -348,11 +348,17 @@ def optional_metadata_change(change, owner):
     return _added_header(change) == owner
 
 
-def restored_region(text, before, after, reference):
-    """Recognize a reverted region without accepting an edited mod wrapper."""
+def restored_region(text, before, after, reference, changes=()):
+    """Recognize a reverted region without accepting an edited mod wrapper.
+
+    Other regions in changes may still be installed and can share generic lines.
+    """
     if (not before or text.count(after) or text.count(before) != 1
             or reference.count(before) != 1):
         return False
+    for change in changes:
+        if change["after"] != after and text.count(change["after"]) == 1:
+            text = text.replace(change["after"], change["before"], 1)
     # Native context can survive inside an edited addition, even without markers.
     return not any(line.strip() and line in text and line not in before and line not in reference
                    for line in after.splitlines(keepends=True))

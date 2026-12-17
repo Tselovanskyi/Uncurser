@@ -7,9 +7,10 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from app import engine, fluidd_screws, mesh, mod_versions, mods, screws
+from app import engine, fluidd_screws, mesh, mod_comments, mod_versions, mods, screws, storage
 from app.remote import Connection
-from tests import test_mods, test_screws
+from tests import test_mod_versions, test_mods, test_screws
+from tests.test_chamber_minimum import SD_SOURCE
 
 
 def stamp(snapshot, records):
@@ -49,7 +50,7 @@ class HelperVersionTests(unittest.TestCase):
                 frontend.data = data
                 frontend.analysis = dict(current.screws.analysis)
                 pending = engine.prepare_all(current, None, mesh_desired=True)
-                self.assertEqual(pending[mesh.TARGET], mesh.transform(test_screws.SOURCE, True))
+                self.assertEqual(mod_comments.strip(pending[mesh.TARGET]), mesh.transform(test_screws.SOURCE, True))
                 self.assertEqual(set(pending), {mesh.TARGET, mod_versions.TARGET})
                 self.assertEqual(set(mod_versions.load(pending[mod_versions.TARGET])), {mesh.TARGET})
 
@@ -99,16 +100,18 @@ class HelperVersionTests(unittest.TestCase):
                          {screws.PYTHON, screws.CONFIG})
         self.assertEqual(mod_versions.undo_files(screws.PYTHON, engine.helper_current(current), helper),
                          engine.helper_current(before))
-        self.assertEqual(helper["files"][mesh.TARGET]["undo"],
-                         [{"before": "", "after": screws.SCREWS_INCLUDE}])
+        include, comment = helper["files"][mesh.TARGET]["undo"]
+        self.assertEqual(include, {"before": "", "after": screws.SCREWS_INCLUDE})
+        self.assertEqual(comment["before"], "")
+        self.assertEqual(mod_comments.read(comment["after"].encode())[screws.PYTHON]["version"],
+                         mod_versions.VERSIONS[screws.PYTHON])
         self.assertNotIn("// synthetic bundle", helper["files"][fluidd_screws.TARGET]["undo"][0]["after"])
 
         legacy = test_screws.snapshot(True, True)
         self.assertEqual(engine.version_details(legacy, screws.PYTHON), "Unknown version")
-        enrolled = engine.prepare_all(legacy, None, update=True)
-        self.assertEqual(mod_versions.load(enrolled[mod_versions.TARGET])[screws.PYTHON], helper)
-        for name, data in engine.helper_current(legacy).items():
-            self.assertEqual(enrolled[name], data)
+        # Only the three shipped unstamped mods may be enrolled; an unrecorded helper needs Fix issues.
+        self.assertIn("Unknown installed mod version", engine.firmware_issues(legacy)[screws.PYTHON]["reason"])
+        self.assertEqual(engine.prepare_all(legacy, None, update=True), {})
 
     def test_uninstall_uses_saved_undo_without_current_payload_or_popup_templates(self):
         before, current, _ = self.installed()
@@ -164,7 +167,7 @@ class HelperVersionTests(unittest.TestCase):
                                                  screws_desired=helper_choice, update=True)
                 expected = mesh.transform(test_screws.SOURCE, speed_choice is not False, test_screws.SOURCE)
                 expected = screws.edit_include(expected, helper_choice is not False).replace(b"0.1, 0.2", b"0.3, 0.4")
-                self.assertEqual(pending[mesh.TARGET], expected)
+                self.assertEqual(mod_comments.strip(pending[mesh.TARGET]), expected)
                 installed = mod_versions.load(pending[mod_versions.TARGET])
                 for name, choice in ((mesh.TARGET, speed_choice), (screws.PYTHON, helper_choice)):
                     if choice is False:
@@ -225,11 +228,15 @@ class HelperVersionTests(unittest.TestCase):
         current.analysis = {"known": True, "enabled": True, "patchable": True}
         current.original = test_mods.SOURCE
         current.original_hash = mods.digest(test_mods.SOURCE)
+        current.original_identity = engine.network.device_identity(current.status)
+        current.heating_sd = engine.MeshSnapshot(SD_SOURCE, mods.digest(SD_SOURCE), mods.SD.inspect(SD_SOURCE, SD_SOURCE),
+                                                 SD_SOURCE, mods.digest(SD_SOURCE), original_identity=current.original_identity)
         records = mod_versions.load(current.versions.data)
-        records[mods.TARGET] = mod_versions.capture(mods.TARGET, current.original, current.data)
+        records[mods.TARGET] = test_mod_versions.capture_heating(current)
         stamp(current, records)
         restored = engine.prepare_all(current, None, restore=True)
         self.assertEqual(restored[mods.TARGET], test_mods.SOURCE)
+        self.assertEqual(restored[mods.SD_TARGET], SD_SOURCE)
         for name in mod_versions.FILES[screws.PYTHON]:
             self.assertNotIn(name, restored)
         retained = mod_versions.load(restored.get(mod_versions.TARGET, current.versions.data))
@@ -252,6 +259,7 @@ class HelperVersionTests(unittest.TestCase):
             fluidd_screws.TARGET: [[fluidd_screws.ORIGINAL_RENDER, old_render]],
         })
         record["version"] = "0.1.6"
+        record["firmware"] = engine.network.device_identity(current.status)[1]
         for name, data in old.items():
             value = engine.file_snapshot(current, name)
             value.data, value.sha256 = data, mods.digest(data)
@@ -279,6 +287,8 @@ class HelperVersionTests(unittest.TestCase):
                 return self
             def __exit__(self, *args):
                 pass
+            def read_session(self):
+                return contextlib.nullcontext()
             def prefetch(self, paths):
                 pass
             def read(self, name):
@@ -286,11 +296,12 @@ class HelperVersionTests(unittest.TestCase):
                 return None if data is None else {"data": data, "sha256": mods.digest(data)}
             def identity(self):
                 return {"history": True}
-            def python(self, *args):
-                return tree
+            def python(self, script, *args, **kwargs):
+                return [] if script == storage._RECOVERY_COPIES else tree
 
         self.assertFalse(engine.scan_screws(Reader(), current.mesh, tree).analysis["patchable"])
         with patch.object(engine, "Remote", return_value=Reader()), \
+                patch.object(engine.network, "fluidd_macros", return_value=None), \
                 patch.object(engine.network, "status", return_value=current.status):
             current = engine.scan(Connection("192.0.2.1"), Path("unused"))
             self.assertEqual({name: current.screws.analysis[name] for name in ("known", "enabled", "patchable")},
@@ -305,11 +316,13 @@ class HelperVersionTests(unittest.TestCase):
                         tree["files"][duplicate] = {"data": base64.b64encode(data).decode(),
                                                     "sha256": mods.digest(data)}
                     blocked = engine.scan(Connection("192.0.2.1"), Path("unused"))
-                    self.assertFalse(blocked.screws.analysis["patchable"])
                     if conflict == "Fluidd alternate":
+                        self.assertFalse(blocked.screws.analysis["patchable"])
                         self.assertIn("dependency_error", blocked.screws.frontend[fluidd_screws.TARGET].analysis)
                         del documents[fluidd_screws.TARGET + ".gz"]
                     else:
+                        # A duplicate [bed_mesh] value blocks the mesh mod; the helper never edits it.
+                        self.assertFalse(blocked.mesh.analysis["patchable"])
                         self.assertIn("include_error", blocked.mesh.analysis)
                         del tree["files"][duplicate]
 
@@ -319,16 +332,21 @@ class HelperVersionTests(unittest.TestCase):
         new_record = mod_versions.load(updated[mod_versions.TARGET])[screws.PYTHON]
         self.assertEqual(new_record["version"], mod_versions.VERSIONS[screws.PYTHON])
         self.assertNotIn(b'\nspeed:', updated[screws.CONFIG])
-        self.assertEqual(updated[screws.PYTHON], screws.payload(screws.PYTHON))
-        self.assertEqual(updated[fluidd_screws.TARGET], fluidd_screws.transform(
+        self.assertEqual(mod_comments.strip(updated[screws.PYTHON]), screws.payload(screws.PYTHON))
+        self.assertEqual(mod_comments.strip(updated[fluidd_screws.TARGET]), fluidd_screws.transform(
             fluidd_screws.TARGET, baseline[fluidd_screws.TARGET], True))
         self.assertEqual(mod_versions.undo_files(screws.PYTHON,
             {name: updated[name] for name in mod_versions.FILES[screws.PYTHON]}, new_record), baseline)
         pairs = engine.helper_js_replacements(current, updated[fluidd_screws.TARGET])
         latest_pairs = [list(pair) for pair in fluidd_screws.blocks(fluidd_screws.TARGET)]
+        # The last pair adds only the helper's ownership comment to the popup bundle.
+        *pairs, (unstamped, stamped) = pairs
+        self.assertEqual(mod_comments.strip(stamped.encode()), unstamped.encode())
+        self.assertIn(screws.PYTHON, mod_comments.read(stamped.encode()))
         self.assertEqual(pairs, [[old_render, fluidd_screws.ORIGINAL_RENDER], *latest_pairs])
-        self.assertEqual(new_record['files'][fluidd_screws.TARGET]['undo'],
-                         [{'before': before, 'after': after} for before, after in latest_pairs])
+        *undo, comment = new_record['files'][fluidd_screws.TARGET]['undo']
+        self.assertEqual(undo, [{'before': before, 'after': after} for before, after in latest_pairs])
+        self.assertIn(screws.PYTHON, mod_comments.read(comment['after'].encode()))
 
 
 if __name__ == "__main__":

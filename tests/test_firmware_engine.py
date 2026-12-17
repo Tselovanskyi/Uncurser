@@ -23,7 +23,7 @@ def stamp(current, records):
 def installed(firmware=None):
     current = test_mod_versions.installed_snapshot()
     current.status = {"native": {"model": "F008", "modelVersion": CURRENT}}
-    records = {path: mod_versions.capture(path, original, engine.file_snapshot(current, path).data)
+    records = {path: test_mod_versions.capture_record(current, path, original)
                for path, original in test_mod_versions.SOURCES.items()}
     if firmware is not None:
         for record in records.values():

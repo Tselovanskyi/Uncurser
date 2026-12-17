@@ -67,6 +67,8 @@ class ObsoleteApplyTests(unittest.TestCase):
                 after.backup_guards = {mods.ORIGINAL: None, mods.MANIFEST: None}
                 after.storage_moves = after.storage_cleanup = ()
                 if active:
+                    sd = after.heating_sd
+                    sd.data, sd.sha256 = sd.original, sd.original_hash
                     records = mod_versions.load(before.versions.data)
                     records.pop(mods.TARGET)
                     after.versions.data = mod_versions.dump(records)
@@ -77,7 +79,7 @@ class ObsoleteApplyTests(unittest.TestCase):
                         patch.object(engine.network, "require_idle"), \
                         patch.object(engine.network, "status", return_value=before.status):
                     command = remote.return_value.__enter__.return_value.python
-                    command.return_value = {"retired": paths, "saved": [mods.TARGET] if active else []}
+                    command.return_value = {"retired": paths, "saved": list(mods.FILES) if active else []}
                     result = engine.apply(Connection("192.0.2.1"), Path("unused"), before,
                                           False if active else None, retire_old_backups=isolated)
                 request = command.call_args.args[1]
