@@ -9,7 +9,7 @@ Currently supports Creality K2 Plus firmware 1.1.6.4, 1.1.7.0, and 1.1.8.0. Test
 >Erase "G-code thumbnails" field in Orca's printer settings so the printer firmware can reach the values needed for Adaptive Bed Mesh, otherwise they're burried too deep in generated G-Code behind the thumbnail code.
 
 > [!CAUTION]
-> It has not been extensively tested yet. Use it at your own risk!
+> It has not been extensively tested yet. Use it at your own risk! It's recommended to remove all the mods before updating printer's firmware.
 
 
 
